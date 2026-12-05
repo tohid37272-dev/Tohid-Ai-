@@ -1,0 +1,1207 @@
+package com.example.ui.model
+
+import android.content.Context
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.DataStoreCredentialStore
+import com.example.data.local.MessageEntity
+import com.example.data.remote.GeminiException
+import com.example.data.repository.ChatStreamProgress
+import com.example.data.repository.SettingsRepository
+import com.example.data.repository.TohidAppContainer
+import com.example.data.repository.TohidChatRepository
+import com.example.voice.VoiceRecognizer
+import com.example.voice.VoiceSynthesizer
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Immutable
+data class TohidUiState(
+    val assistantStatus: AssistantStatus = AssistantStatus.IDLE,
+    val aiMode: AiMode = AiMode.OMNI,
+    val isOnline: Boolean = true,
+    val chatMessages: List<ChatMessage> = emptyList(),
+    val chatInput: String = "",
+    val isStreaming: Boolean = false,
+    val streamingMessageId: String? = null,
+    val chatErrorMessage: String? = null,
+    val conversations: List<ConversationSummary> = emptyList(),
+    val activeConversationId: String? = null,
+    val activeConversationTitle: String = TohidChatRepository.DEFAULT_CONVERSATION_TITLE,
+    // AI Settings state
+    val selectedModelId: String = DataStoreCredentialStore.DEFAULT_MODEL_ID,
+    val apiKeyInput: String = "",
+    val hasSavedApiKey: Boolean = false,
+    val maskedApiKey: String = "",
+    val connectionStatus: ConnectionStatus = ConnectionStatus.NotConfigured,
+    // Real Voice Assistant state (Phase 3)
+    val voiceTranscript: String = "",
+    val voiceResponsePreview: String = "",
+    val voiceRmsLevel: Float = 0f,
+    val voiceErrorMessage: String? = null,
+    val isVoicePaused: Boolean = false,
+    val isSpeechRecognitionAvailable: Boolean = true,
+    val isTtsInitialized: Boolean = false,
+    val voiceRecognitionLanguage: String = "auto",
+    val availableMaleVoices: List<MaleVoiceOption> = emptyList(),
+    val selectedTtsVoiceName: String = "",
+    val bengaliMaleVoiceWarning: String? = null,
+    val micPermissionState: MicPermissionState = MicPermissionState.UNKNOWN,
+    val showMicRationaleDialog: Boolean = false,
+    // Notes & Vision preview state
+    val notes: List<NoteItem> = defaultNotes,
+    val noteSearchQuery: String = "",
+    val selectedNoteCategory: String = "All",
+    val selectedVisionMode: String = "Object",
+    val visionQuestion: String = "",
+    val visionPreviewCaptured: Boolean = false,
+    // Settings UI state
+    val voiceSpeed: Float = 1.0f,
+    val voicePitch: Float = 0.95f,
+    val wakeWordEnabled: Boolean = true,
+    val selectedVoiceProfile: String = "Tohid Natural (Male)",
+    val neonGlowIntensity: Float = 0.85f,
+    val ambientAnimationsEnabled: Boolean = true,
+    val compactDensity: Boolean = false,
+    val contextMemoryEnabled: Boolean = true,
+    val bilingualAutoDetect: Boolean = true,
+    val preferredLanguage: String = "English & বাংলা",
+    val privateSessionLock: Boolean = false
+)
+
+private val defaultNotes = listOf(
+    NoteItem(
+        id = "n1",
+        title = "TOHID AI Voice Tone & Persona",
+        content = "Warm, intelligent male companion voice. Keep Bengali greetings natural and respectful with crisp neon-violet visual cues.",
+        category = "AI Ideas",
+        updatedAt = "Today, 6:30 PM",
+        isPinned = true
+    ),
+    NoteItem(
+        id = "n2",
+        title = "YouTube Tech Reel Hook (BN)",
+        content = "Opening shot: purple gaming setup with live soundwave orb. Hook line: আপনার পকেটেই আপনার ব্যক্তিগত এআই জগৎ।",
+        category = "Scripts",
+        updatedAt = "Today, 4:15 PM",
+        isPinned = true
+    ),
+    NoteItem(
+        id = "n3",
+        title = "Termux Quick Workspace Stack",
+        content = "pkg update && pkg install python git neovim openssh — link shared storage for local script prototyping.",
+        category = "Code",
+        updatedAt = "Yesterday"
+    ),
+    NoteItem(
+        id = "n4",
+        title = "English → Bangla UI Copy",
+        content = "Start: শুরু করুন • Listening: শুনছি... • Speaking: কথা বলছি... • Tagline: আপনার কণ্ঠ, আমার জগৎ",
+        category = "Bangla",
+        updatedAt = "Dec 1"
+    )
+)
+
+class TohidUiViewModel(
+    private val chatRepository: TohidChatRepository,
+    private val settingsRepository: SettingsRepository,
+    private val voiceRecognizer: VoiceRecognizer,
+    private val voiceSynthesizer: VoiceSynthesizer
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(TohidUiState())
+    val uiState: StateFlow<TohidUiState> = _uiState.asStateFlow()
+
+    private var messageObserverJob: Job? = null
+    private var streamingJob: Job? = null
+    private var liveStreamingText: String = ""
+
+    private var isVoiceRequestInProgress: Boolean = false
+    private var lastSubmittedVoicePrompt: String = ""
+    private var lastSubmittedVoiceTimestampMs: Long = 0L
+    private var pendingVoiceStartAfterPermission: Boolean = false
+
+    init {
+        observeSettingsAndConversations()
+        observeVoiceEngines()
+        initializeActiveConversation()
+    }
+
+    private fun observeSettingsAndConversations() {
+        viewModelScope.launch {
+            settingsRepository.apiKeyFlow.collect { savedKey ->
+                _uiState.update { state ->
+                    val hasKey = savedKey.isNotBlank()
+                    val nextStatus = when {
+                        state.connectionStatus is ConnectionStatus.Connected ||
+                            state.connectionStatus is ConnectionStatus.Testing -> state.connectionStatus
+                        hasKey -> ConnectionStatus.Saved
+                        else -> ConnectionStatus.NotConfigured
+                    }
+                    state.copy(
+                        hasSavedApiKey = hasKey,
+                        maskedApiKey = if (hasKey) maskApiKey(savedKey) else "",
+                        apiKeyInput = if (state.apiKeyInput.isEmpty() && hasKey) savedKey else state.apiKeyInput,
+                        connectionStatus = nextStatus
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.selectedModelFlow.collect { modelId ->
+                _uiState.update { it.copy(selectedModelId = modelId) }
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.preferredLanguageFlow.collect { lang ->
+                _uiState.update { it.copy(preferredLanguage = lang) }
+                voiceSynthesizer.refreshVoices(
+                    savedVoiceName = _uiState.value.selectedTtsVoiceName,
+                    preferredLanguage = lang
+                )
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.bilingualAutoDetectFlow.collect { enabled ->
+                _uiState.update { it.copy(bilingualAutoDetect = enabled) }
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.contextMemoryFlow.collect { enabled ->
+                _uiState.update { it.copy(contextMemoryEnabled = enabled) }
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.voiceSpeedFlow.collect { speed ->
+                _uiState.update { it.copy(voiceSpeed = speed) }
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.voicePitchFlow.collect { pitch ->
+                _uiState.update { it.copy(voicePitch = pitch) }
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.selectedVoiceProfileFlow.collect { profile ->
+                _uiState.update { it.copy(selectedVoiceProfile = profile) }
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.selectedTtsVoiceNameFlow.collect { voiceName ->
+                _uiState.update { it.copy(selectedTtsVoiceName = voiceName) }
+                if (voiceName.isNotBlank()) {
+                    voiceSynthesizer.refreshVoices(
+                        savedVoiceName = voiceName,
+                        preferredLanguage = _uiState.value.preferredLanguage
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.wakeWordEnabledFlow.collect { enabled ->
+                _uiState.update { it.copy(wakeWordEnabled = enabled) }
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.voiceRecognitionLanguageFlow.collect { langTag ->
+                _uiState.update { it.copy(voiceRecognitionLanguage = langTag) }
+            }
+        }
+
+        viewModelScope.launch {
+            chatRepository.observeConversations().collect { entities ->
+                val summaries = entities.map { entity ->
+                    ConversationSummary(
+                        id = entity.id,
+                        title = entity.title,
+                        modelId = entity.modelId,
+                        updatedAt = entity.updatedAt,
+                        updatedLabel = formatConversationTime(entity.updatedAt)
+                    )
+                }
+                _uiState.update { state ->
+                    val activeTitle = summaries
+                        .firstOrNull { it.id == state.activeConversationId }
+                        ?.title
+                        ?: state.activeConversationTitle
+                    state.copy(
+                        conversations = summaries,
+                        activeConversationTitle = activeTitle
+                    )
+                }
+            }
+        }
+    }
+
+    private fun observeVoiceEngines() {
+        viewModelScope.launch {
+            voiceRecognizer.state.collect { speechState ->
+                _uiState.update { state ->
+                    val nextTranscript = if (speechState.partialTranscript.isNotBlank()) {
+                        speechState.partialTranscript
+                    } else {
+                        state.voiceTranscript
+                    }
+                    val nextStatus = when {
+                        speechState.isListening -> AssistantStatus.LISTENING
+                        state.assistantStatus == AssistantStatus.LISTENING && !speechState.isListening &&
+                            !isVoiceRequestInProgress -> AssistantStatus.IDLE
+                        else -> state.assistantStatus
+                    }
+                    state.copy(
+                        isSpeechRecognitionAvailable = speechState.isAvailable,
+                        voiceRmsLevel = speechState.rmsNormalized,
+                        voiceTranscript = nextTranscript,
+                        assistantStatus = nextStatus
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            voiceSynthesizer.state.collect { ttsState ->
+                _uiState.update { state ->
+                    val nextStatus = when {
+                        ttsState.isSpeaking -> AssistantStatus.SPEAKING
+                        state.assistantStatus == AssistantStatus.SPEAKING &&
+                            !ttsState.isSpeaking &&
+                            !ttsState.isPaused &&
+                            !isVoiceRequestInProgress -> AssistantStatus.IDLE
+                        else -> state.assistantStatus
+                    }
+                    state.copy(
+                        isTtsInitialized = ttsState.isInitialized,
+                        isVoicePaused = ttsState.isPaused,
+                        availableMaleVoices = ttsState.availableMaleVoices,
+                        selectedTtsVoiceName = ttsState.selectedVoiceName.ifBlank { state.selectedTtsVoiceName },
+                        bengaliMaleVoiceWarning = ttsState.bengaliMaleVoiceWarning,
+                        voiceErrorMessage = ttsState.errorMessage ?: state.voiceErrorMessage,
+                        assistantStatus = nextStatus
+                    )
+                }
+            }
+        }
+    }
+
+    private fun initializeActiveConversation() {
+        viewModelScope.launch {
+            val active = chatRepository.ensureActiveConversation()
+            attachConversationObserver(active.id, active.title)
+        }
+    }
+
+    private fun attachConversationObserver(conversationId: String, title: String) {
+        _uiState.update {
+            it.copy(
+                activeConversationId = conversationId,
+                activeConversationTitle = title,
+                chatErrorMessage = null
+            )
+        }
+        messageObserverJob?.cancel()
+        messageObserverJob = viewModelScope.launch {
+            chatRepository.observeMessages(conversationId).collectLatest { entities ->
+                _uiState.update { state ->
+                    val activeStreamId = state.streamingMessageId
+                    val mapped = entities.map { entity ->
+                        entity.toUiModel(
+                            activeStreamId = activeStreamId,
+                            liveStreamText = liveStreamingText
+                        )
+                    }
+                    state.copy(chatMessages = mapped)
+                }
+            }
+        }
+    }
+
+    fun cycleAiMode() {
+        _uiState.update { state ->
+            val modes = AiMode.entries
+            val next = modes[(modes.indexOf(state.aiMode) + 1) % modes.size]
+            val targetModel = when (next) {
+                AiMode.OMNI -> "gemini-2.5-flash"
+                AiMode.PRO -> "gemini-2.5-pro"
+                AiMode.FAST -> "gemini-2.5-flash-lite"
+            }
+            viewModelScope.launch {
+                settingsRepository.saveSelectedModel(targetModel)
+            }
+            state.copy(aiMode = next, selectedModelId = targetModel)
+        }
+    }
+
+    // ---- Real Voice Assistant Pipeline (Phase 3) ----
+
+    fun syncMicPermissionState(granted: Boolean, shouldShowRationale: Boolean) {
+        _uiState.update { state ->
+            val nextPerm = when {
+                granted -> MicPermissionState.GRANTED
+                shouldShowRationale -> MicPermissionState.NEEDS_RATIONALE
+                state.micPermissionState == MicPermissionState.UNKNOWN -> MicPermissionState.UNKNOWN
+                else -> MicPermissionState.PERMANENTLY_DENIED
+            }
+            state.copy(
+                micPermissionState = nextPerm,
+                showMicRationaleDialog = if (granted) false else state.showMicRationaleDialog
+            )
+        }
+    }
+
+    fun onMicPermissionRequestResult(granted: Boolean, shouldShowRationale: Boolean) {
+        if (granted) {
+            _uiState.update {
+                it.copy(
+                    micPermissionState = MicPermissionState.GRANTED,
+                    showMicRationaleDialog = false,
+                    voiceErrorMessage = null
+                )
+            }
+            if (pendingVoiceStartAfterPermission) {
+                pendingVoiceStartAfterPermission = false
+                startVoiceListeningInternal()
+            }
+        } else {
+            pendingVoiceStartAfterPermission = false
+            val deniedState = if (shouldShowRationale) {
+                MicPermissionState.NEEDS_RATIONALE
+            } else {
+                MicPermissionState.PERMANENTLY_DENIED
+            }
+            val message = if (deniedState == MicPermissionState.PERMANENTLY_DENIED) {
+                "মাইক্রোফোন অনুমতি স্থায়ীভাবে বন্ধ করা আছে। ভয়েস ব্যবহার করতে App Settings থেকে Microphone অনুমতি চালু করুন।"
+            } else {
+                "আপনার কথা শুনে উত্তর দিতে TOHID AI-এর মাইক্রোফোন অনুমতি প্রয়োজন।"
+            }
+            _uiState.update {
+                it.copy(
+                    micPermissionState = deniedState,
+                    showMicRationaleDialog = true,
+                    voiceErrorMessage = message,
+                    assistantStatus = AssistantStatus.IDLE
+                )
+            }
+        }
+    }
+
+    fun dismissMicRationaleDialog() {
+        pendingVoiceStartAfterPermission = false
+        _uiState.update { it.copy(showMicRationaleDialog = false) }
+    }
+
+    fun clearVoiceError() {
+        _uiState.update { it.copy(voiceErrorMessage = null) }
+    }
+
+    fun onVoiceMicTriggered(
+        hasMicPermission: Boolean,
+        shouldShowRationale: Boolean,
+        onRequestPermission: () -> Unit
+    ) {
+        _uiState.update { it.copy(voiceErrorMessage = null) }
+
+        if (!hasMicPermission) {
+            pendingVoiceStartAfterPermission = true
+            if (shouldShowRationale && !_uiState.value.showMicRationaleDialog) {
+                _uiState.update {
+                    it.copy(
+                        micPermissionState = MicPermissionState.NEEDS_RATIONALE,
+                        showMicRationaleDialog = true
+                    )
+                }
+            } else {
+                onRequestPermission()
+            }
+            return
+        }
+
+        _uiState.update { it.copy(micPermissionState = MicPermissionState.GRANTED, showMicRationaleDialog = false) }
+
+        val currentStatus = _uiState.value.assistantStatus
+        when {
+            currentStatus == AssistantStatus.LISTENING -> {
+                stopListeningOnly()
+            }
+            currentStatus == AssistantStatus.SPEAKING || _uiState.value.isVoicePaused -> {
+                // Allow interrupting TOHID mid-sentence to speak a new prompt
+                voiceSynthesizer.stop()
+                startVoiceListeningInternal()
+            }
+            currentStatus == AssistantStatus.PROCESSING -> {
+                streamingJob?.cancel()
+                isVoiceRequestInProgress = false
+                startVoiceListeningInternal()
+            }
+            else -> {
+                startVoiceListeningInternal()
+            }
+        }
+    }
+
+    private fun startVoiceListeningInternal() {
+        val languageMode = effectiveRecognitionLanguage()
+        _uiState.update {
+            it.copy(
+                assistantStatus = AssistantStatus.LISTENING,
+                voiceTranscript = "",
+                voiceErrorMessage = null,
+                isVoicePaused = false
+            )
+        }
+        voiceRecognizer.startListening(
+            languageMode = languageMode,
+            onFinalResult = { transcript ->
+                handleRecognizedVoiceTranscript(transcript)
+            },
+            onError = { errorMsg ->
+                _uiState.update {
+                    it.copy(
+                        assistantStatus = AssistantStatus.IDLE,
+                        voiceErrorMessage = errorMsg
+                    )
+                }
+            }
+        )
+    }
+
+    internal fun handleRecognizedVoiceTranscript(rawTranscript: String) {
+        val clean = rawTranscript.trim()
+        if (clean.isEmpty()) {
+            _uiState.update { it.copy(assistantStatus = AssistantStatus.IDLE) }
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (isVoiceRequestInProgress) return
+        if (clean == lastSubmittedVoicePrompt && (now - lastSubmittedVoiceTimestampMs) < 1500L) {
+            return
+        }
+
+        isVoiceRequestInProgress = true
+        lastSubmittedVoicePrompt = clean
+        lastSubmittedVoiceTimestampMs = now
+
+        _uiState.update {
+            it.copy(
+                assistantStatus = AssistantStatus.PROCESSING,
+                voiceTranscript = clean,
+                voiceResponsePreview = "",
+                voiceErrorMessage = null
+            )
+        }
+
+        streamingJob?.cancel()
+        streamingJob = viewModelScope.launch {
+            try {
+                val convId = _uiState.value.activeConversationId ?: run {
+                    val active = chatRepository.ensureActiveConversation()
+                    attachConversationObserver(active.id, active.title)
+                    active.id
+                }
+
+                var completedText: String? = null
+                var failedError: GeminiException? = null
+
+                chatRepository.sendUserMessageAndStreamReply(convId, clean).collect { progress ->
+                    when (progress) {
+                        is ChatStreamProgress.Started -> {
+                            _uiState.update { state ->
+                                state.copy(
+                                    isStreaming = true,
+                                    streamingMessageId = progress.assistantMessageId
+                                )
+                            }
+                        }
+                        is ChatStreamProgress.Streaming -> {
+                            liveStreamingText = progress.partialText
+                            _uiState.update { state ->
+                                state.copy(
+                                    isStreaming = true,
+                                    streamingMessageId = progress.assistantMessageId,
+                                    voiceResponsePreview = progress.partialText
+                                )
+                            }
+                        }
+                        is ChatStreamProgress.Completed -> {
+                            liveStreamingText = ""
+                            completedText = progress.fullText
+                            _uiState.update { state ->
+                                state.copy(
+                                    isStreaming = false,
+                                    streamingMessageId = null,
+                                    voiceResponsePreview = progress.fullText
+                                )
+                            }
+                        }
+                        is ChatStreamProgress.Failed -> {
+                            liveStreamingText = ""
+                            failedError = progress.error
+                            _uiState.update { state ->
+                                state.copy(
+                                    isStreaming = false,
+                                    streamingMessageId = null,
+                                    chatErrorMessage = progress.error.userMessageBn
+                                )
+                            }
+                        }
+                    }
+                }
+
+                isVoiceRequestInProgress = false
+                val err = failedError
+                if (err != null) {
+                    _uiState.update {
+                        it.copy(
+                            assistantStatus = AssistantStatus.IDLE,
+                            voiceErrorMessage = err.userMessageBn
+                        )
+                    }
+                    return@launch
+                }
+
+                val answer = completedText.orEmpty().trim()
+                if (answer.isNotEmpty() && _uiState.value.assistantStatus != AssistantStatus.SLEEP) {
+                    val stateSnap = _uiState.value
+                    _uiState.update { it.copy(assistantStatus = AssistantStatus.SPEAKING) }
+                    voiceSynthesizer.speak(
+                        text = answer,
+                        preferredLanguage = stateSnap.preferredLanguage,
+                        speechRate = stateSnap.voiceSpeed,
+                        pitch = stateSnap.voicePitch,
+                        onCompleted = {
+                            _uiState.update { current ->
+                                if (current.assistantStatus == AssistantStatus.SPEAKING) {
+                                    current.copy(assistantStatus = AssistantStatus.IDLE)
+                                } else {
+                                    current
+                                }
+                            }
+                        }
+                    )
+                } else if (_uiState.value.assistantStatus == AssistantStatus.PROCESSING) {
+                    _uiState.update { it.copy(assistantStatus = AssistantStatus.IDLE) }
+                }
+            } catch (t: Throwable) {
+                isVoiceRequestInProgress = false
+                if (t !is kotlinx.coroutines.CancellationException) {
+                    val bnError = (t as? GeminiException)?.userMessageBn
+                        ?: GeminiException.MalformedResponse(t).userMessageBn
+                    _uiState.update {
+                        it.copy(
+                            isStreaming = false,
+                            streamingMessageId = null,
+                            assistantStatus = AssistantStatus.IDLE,
+                            voiceErrorMessage = bnError
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopListeningOnly() {
+        voiceRecognizer.stopListening()
+        _uiState.update {
+            if (it.assistantStatus == AssistantStatus.LISTENING) {
+                it.copy(assistantStatus = AssistantStatus.IDLE, voiceRmsLevel = 0f)
+            } else {
+                it
+            }
+        }
+    }
+
+    fun pauseOrResumeVoiceSpeech() {
+        val state = _uiState.value
+        when {
+            state.assistantStatus == AssistantStatus.SPEAKING -> {
+                voiceSynthesizer.pause()
+                _uiState.update { it.copy(isVoicePaused = true, assistantStatus = AssistantStatus.IDLE) }
+            }
+            state.isVoicePaused -> {
+                voiceSynthesizer.resume()
+                _uiState.update { it.copy(isVoicePaused = false, assistantStatus = AssistantStatus.SPEAKING) }
+            }
+        }
+    }
+
+    fun toggleSleepMode() {
+        val current = _uiState.value.assistantStatus
+        if (current == AssistantStatus.SLEEP) {
+            _uiState.update { it.copy(assistantStatus = AssistantStatus.IDLE) }
+        } else {
+            voiceRecognizer.cancel()
+            if (current == AssistantStatus.SPEAKING) {
+                voiceSynthesizer.pause()
+            } else {
+                voiceSynthesizer.stop()
+            }
+            streamingJob?.cancel()
+            isVoiceRequestInProgress = false
+            _uiState.update {
+                it.copy(
+                    assistantStatus = AssistantStatus.SLEEP,
+                    isStreaming = false,
+                    streamingMessageId = null,
+                    voiceRmsLevel = 0f
+                )
+            }
+        }
+    }
+
+    fun stopAssistant() {
+        voiceRecognizer.cancel()
+        voiceSynthesizer.stop()
+        streamingJob?.cancel()
+        liveStreamingText = ""
+        isVoiceRequestInProgress = false
+        _uiState.update {
+            it.copy(
+                assistantStatus = AssistantStatus.IDLE,
+                isVoicePaused = false,
+                isStreaming = false,
+                streamingMessageId = null,
+                voiceRmsLevel = 0f
+            )
+        }
+    }
+
+    fun onAppBackgrounded() {
+        // Immediately stop microphone resources when app leaves foreground
+        voiceRecognizer.cancel()
+        if (_uiState.value.assistantStatus == AssistantStatus.SPEAKING) {
+            voiceSynthesizer.pause()
+        }
+        _uiState.update { state ->
+            val nextStatus = when (state.assistantStatus) {
+                AssistantStatus.LISTENING, AssistantStatus.SPEAKING -> AssistantStatus.IDLE
+                else -> state.assistantStatus
+            }
+            state.copy(assistantStatus = nextStatus, voiceRmsLevel = 0f)
+        }
+    }
+
+    fun cycleVoiceRecognitionLanguage() {
+        val order = listOf("auto", "bn-BD", "en-US")
+        val current = _uiState.value.voiceRecognitionLanguage
+        val next = order[(order.indexOf(current) + 1) % order.size]
+        setVoiceRecognitionLanguage(next)
+    }
+
+    fun setVoiceRecognitionLanguage(languageTag: String) {
+        viewModelScope.launch {
+            settingsRepository.saveVoiceRecognitionLanguage(languageTag)
+        }
+        _uiState.update { it.copy(voiceRecognitionLanguage = languageTag) }
+    }
+
+    fun selectMaleTtsVoice(voiceName: String) {
+        viewModelScope.launch {
+            settingsRepository.saveSelectedTtsVoiceName(voiceName)
+        }
+        voiceSynthesizer.selectMaleVoice(voiceName)
+        _uiState.update { it.copy(selectedTtsVoiceName = voiceName) }
+    }
+
+    fun refreshTtsVoices() {
+        voiceSynthesizer.refreshVoices(
+            savedVoiceName = _uiState.value.selectedTtsVoiceName,
+            preferredLanguage = _uiState.value.preferredLanguage
+        )
+    }
+
+    private fun effectiveRecognitionLanguage(): String {
+        return when (_uiState.value.voiceRecognitionLanguage) {
+            "bn-BD", "en-US" -> _uiState.value.voiceRecognitionLanguage
+            else -> when (_uiState.value.preferredLanguage) {
+                "English" -> "en-US"
+                "বাংলা" -> "bn-BD"
+                else -> "auto"
+            }
+        }
+    }
+
+    // ---- Chat Actions ----
+
+    fun updateChatInput(value: String) {
+        _uiState.update { it.copy(chatInput = value, chatErrorMessage = null) }
+    }
+
+    fun dismissChatError() {
+        _uiState.update { it.copy(chatErrorMessage = null) }
+    }
+
+    fun sendMessage() {
+        if (_uiState.value.isStreaming) return
+        val prompt = _uiState.value.chatInput.trim()
+        if (prompt.isEmpty()) {
+            _uiState.update {
+                it.copy(chatErrorMessage = GeminiException.EmptyMessage().userMessageBn)
+            }
+            return
+        }
+
+        val optimisticMsg = ChatMessage(
+            id = "pending_user_${System.currentTimeMillis()}",
+            isFromUser = true,
+            text = prompt,
+            timestamp = "Just now"
+        )
+        _uiState.update { state ->
+            state.copy(
+                chatInput = "",
+                chatErrorMessage = null,
+                chatMessages = state.chatMessages + optimisticMsg
+            )
+        }
+
+        streamingJob?.cancel()
+        streamingJob = viewModelScope.launch {
+            val convId = _uiState.value.activeConversationId ?: run {
+                val active = chatRepository.ensureActiveConversation()
+                attachConversationObserver(active.id, active.title)
+                active.id
+            }
+
+            collectStreamProgress(chatRepository.sendUserMessageAndStreamReply(convId, prompt))
+        }
+    }
+
+    fun retryMessage(failedAssistantMessageId: String) {
+        if (_uiState.value.isStreaming) return
+        val convId = _uiState.value.activeConversationId ?: return
+        streamingJob?.cancel()
+        streamingJob = viewModelScope.launch {
+            collectStreamProgress(
+                chatRepository.retryFailedMessage(convId, failedAssistantMessageId)
+            )
+        }
+    }
+
+    private suspend fun collectStreamProgress(flow: Flow<ChatStreamProgress>) {
+        liveStreamingText = ""
+        flow.collect { progress ->
+            when (progress) {
+                is ChatStreamProgress.Started -> {
+                    liveStreamingText = ""
+                    _uiState.update { state ->
+                        state.copy(
+                            isStreaming = true,
+                            streamingMessageId = progress.assistantMessageId,
+                            chatErrorMessage = null,
+                            chatMessages = state.chatMessages.map { msg ->
+                                if (msg.id == progress.assistantMessageId) {
+                                    msg.copy(isStreaming = true, isError = false, text = "")
+                                } else {
+                                    msg
+                                }
+                            }
+                        )
+                    }
+                }
+                is ChatStreamProgress.Streaming -> {
+                    liveStreamingText = progress.partialText
+                    _uiState.update { state ->
+                        state.copy(
+                            isStreaming = true,
+                            streamingMessageId = progress.assistantMessageId,
+                            chatMessages = state.chatMessages.map { msg ->
+                                if (msg.id == progress.assistantMessageId) {
+                                    msg.copy(text = progress.partialText, isStreaming = true)
+                                } else {
+                                    msg
+                                }
+                            }
+                        )
+                    }
+                }
+                is ChatStreamProgress.Completed -> {
+                    liveStreamingText = ""
+                    _uiState.update { state ->
+                        state.copy(
+                            isStreaming = false,
+                            streamingMessageId = null,
+                            chatMessages = state.chatMessages.map { msg ->
+                                if (msg.id == progress.assistantMessageId) {
+                                    msg.copy(
+                                        text = progress.fullText,
+                                        isStreaming = false,
+                                        isError = false
+                                    )
+                                } else {
+                                    msg
+                                }
+                            }
+                        )
+                    }
+                }
+                is ChatStreamProgress.Failed -> {
+                    liveStreamingText = ""
+                    _uiState.update { state ->
+                        state.copy(
+                            isStreaming = false,
+                            streamingMessageId = null,
+                            chatErrorMessage = progress.error.userMessageBn
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun startNewConversation() {
+        streamingJob?.cancel()
+        liveStreamingText = ""
+        isVoiceRequestInProgress = false
+        _uiState.update {
+            it.copy(
+                isStreaming = false,
+                streamingMessageId = null,
+                chatErrorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            val created = chatRepository.createNewConversation()
+            attachConversationObserver(created.id, created.title)
+        }
+    }
+
+    fun selectConversation(conversationId: String) {
+        if (conversationId == _uiState.value.activeConversationId) return
+        streamingJob?.cancel()
+        liveStreamingText = ""
+        isVoiceRequestInProgress = false
+        _uiState.update {
+            it.copy(
+                isStreaming = false,
+                streamingMessageId = null,
+                chatErrorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            val selected = chatRepository.selectConversation(conversationId)
+            if (selected != null) {
+                attachConversationObserver(selected.id, selected.title)
+            }
+        }
+    }
+
+    fun clearActiveConversation() {
+        val convId = _uiState.value.activeConversationId ?: return
+        streamingJob?.cancel()
+        liveStreamingText = ""
+        isVoiceRequestInProgress = false
+        _uiState.update {
+            it.copy(
+                isStreaming = false,
+                streamingMessageId = null,
+                chatErrorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            chatRepository.clearConversation(convId)
+        }
+    }
+
+    fun deleteConversation(conversationId: String) {
+        val deletingActive = conversationId == _uiState.value.activeConversationId
+        if (deletingActive) {
+            streamingJob?.cancel()
+            liveStreamingText = ""
+            isVoiceRequestInProgress = false
+            _uiState.update { it.copy(isStreaming = false, streamingMessageId = null) }
+        }
+        viewModelScope.launch {
+            val nextActive = chatRepository.deleteConversation(conversationId)
+            if (deletingActive) {
+                attachConversationObserver(nextActive.id, nextActive.title)
+            }
+        }
+    }
+
+    // ---- AI Settings Actions ----
+
+    fun updateApiKeyInput(value: String) {
+        _uiState.update { it.copy(apiKeyInput = value) }
+    }
+
+    fun saveApiKey() {
+        val clean = _uiState.value.apiKeyInput.trim()
+        if (clean.isEmpty()) {
+            _uiState.update {
+                it.copy(connectionStatus = ConnectionStatus.Error(GeminiException.MissingApiKey().userMessageBn))
+            }
+            return
+        }
+        viewModelScope.launch {
+            settingsRepository.saveApiKey(clean)
+            _uiState.update {
+                it.copy(
+                    apiKeyInput = clean,
+                    hasSavedApiKey = true,
+                    maskedApiKey = maskApiKey(clean),
+                    connectionStatus = ConnectionStatus.Saved
+                )
+            }
+        }
+    }
+
+    fun clearApiKey() {
+        viewModelScope.launch {
+            settingsRepository.clearApiKey()
+            _uiState.update {
+                it.copy(
+                    apiKeyInput = "",
+                    hasSavedApiKey = false,
+                    maskedApiKey = "",
+                    connectionStatus = ConnectionStatus.NotConfigured
+                )
+            }
+        }
+    }
+
+    fun testApiConnection() {
+        viewModelScope.launch {
+            val keyToTest = _uiState.value.apiKeyInput.trim().ifEmpty {
+                settingsRepository.getApiKey().trim()
+            }
+            if (keyToTest.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        connectionStatus = ConnectionStatus.Error(GeminiException.MissingApiKey().userMessageBn)
+                    )
+                }
+                return@launch
+            }
+            _uiState.update { it.copy(connectionStatus = ConnectionStatus.Testing) }
+            val result = settingsRepository.testConnection(keyToTest, _uiState.value.selectedModelId)
+            result.fold(
+                onSuccess = { msg ->
+                    if (!_uiState.value.hasSavedApiKey || _uiState.value.apiKeyInput.trim() == keyToTest) {
+                        settingsRepository.saveApiKey(keyToTest)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            hasSavedApiKey = true,
+                            maskedApiKey = maskApiKey(keyToTest),
+                            connectionStatus = ConnectionStatus.Connected(msg)
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val bnMessage = (error as? GeminiException)?.userMessageBn
+                        ?: GeminiException.MalformedResponse(error).userMessageBn
+                    _uiState.update {
+                        it.copy(connectionStatus = ConnectionStatus.Error(bnMessage))
+                    }
+                }
+            )
+        }
+    }
+
+    fun selectGeminiModel(modelId: String) {
+        viewModelScope.launch {
+            settingsRepository.saveSelectedModel(modelId)
+        }
+        _uiState.update { state ->
+            val updatedStatus = if (state.connectionStatus is ConnectionStatus.Connected) {
+                ConnectionStatus.Saved
+            } else {
+                state.connectionStatus
+            }
+            state.copy(selectedModelId = modelId, connectionStatus = updatedStatus)
+        }
+    }
+
+    // ---- Notes & Vision preview actions ----
+
+    fun updateNoteSearch(query: String) {
+        _uiState.update { it.copy(noteSearchQuery = query) }
+    }
+
+    fun selectNoteCategory(category: String) {
+        _uiState.update { it.copy(selectedNoteCategory = category) }
+    }
+
+    fun addNote(title: String, content: String, category: String) {
+        if (title.isBlank() && content.isBlank()) return
+        _uiState.update { state ->
+            val created = NoteItem(
+                id = "note_${state.notes.size + 1}",
+                title = title.ifBlank { "Untitled Note" },
+                content = content.ifBlank { "Draft note created in TOHID AI." },
+                category = category,
+                updatedAt = "Just now",
+                isPinned = false
+            )
+            state.copy(notes = listOf(created) + state.notes)
+        }
+    }
+
+    fun selectVisionMode(mode: String) {
+        _uiState.update { it.copy(selectedVisionMode = mode) }
+    }
+
+    fun updateVisionQuestion(query: String) {
+        _uiState.update { it.copy(visionQuestion = query) }
+    }
+
+    fun triggerVisionCapturePreview() {
+        _uiState.update { it.copy(visionPreviewCaptured = !it.visionPreviewCaptured) }
+    }
+
+    // ---- Voice & Appearance Settings ----
+
+    fun updateVoiceSpeed(value: Float) {
+        val clamped = value.coerceIn(0.7f, 1.5f)
+        viewModelScope.launch { settingsRepository.saveVoiceSpeed(clamped) }
+        _uiState.update { it.copy(voiceSpeed = clamped) }
+    }
+
+    fun updateVoicePitch(value: Float) {
+        val clamped = value.coerceIn(0.7f, 1.3f)
+        viewModelScope.launch { settingsRepository.saveVoicePitch(clamped) }
+        _uiState.update { it.copy(voicePitch = clamped) }
+    }
+
+    fun setWakeWordEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.saveWakeWordEnabled(enabled) }
+        _uiState.update { it.copy(wakeWordEnabled = enabled) }
+    }
+
+    fun selectVoiceProfile(profile: String) {
+        val recommendedPitch = when (profile) {
+            "Tohid Deep Studio" -> 0.85f
+            "Tohid Crisp" -> 1.0f
+            else -> 0.95f
+        }
+        viewModelScope.launch {
+            settingsRepository.saveSelectedVoiceProfile(profile)
+            settingsRepository.saveVoicePitch(recommendedPitch)
+        }
+        _uiState.update { it.copy(selectedVoiceProfile = profile, voicePitch = recommendedPitch) }
+    }
+
+    fun updateNeonGlowIntensity(value: Float) {
+        _uiState.update { it.copy(neonGlowIntensity = value) }
+    }
+
+    fun setAmbientAnimationsEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(ambientAnimationsEnabled = enabled) }
+    }
+
+    fun setContextMemoryEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.saveContextMemory(enabled)
+        }
+        _uiState.update { it.copy(contextMemoryEnabled = enabled) }
+    }
+
+    fun setBilingualAutoDetect(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.saveBilingualAutoDetect(enabled)
+        }
+        _uiState.update { it.copy(bilingualAutoDetect = enabled) }
+    }
+
+    fun selectPreferredLanguage(language: String) {
+        viewModelScope.launch {
+            settingsRepository.savePreferredLanguage(language)
+        }
+        _uiState.update { it.copy(preferredLanguage = language) }
+    }
+
+    fun setPrivateSessionLock(enabled: Boolean) {
+        _uiState.update { it.copy(privateSessionLock = enabled) }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        voiceRecognizer.release()
+        voiceSynthesizer.release()
+    }
+
+    private fun MessageEntity.toUiModel(
+        activeStreamId: String?,
+        liveStreamText: String
+    ): ChatMessage {
+        val isCurrentlyStreaming = activeStreamId == id
+        val effectiveText = if (isCurrentlyStreaming && liveStreamText.length > text.length) {
+            liveStreamText
+        } else {
+            text
+        }
+        return ChatMessage(
+            id = id,
+            isFromUser = isFromUser,
+            text = effectiveText,
+            timestamp = timestampLabel,
+            badge = badge,
+            isError = isError,
+            isStreaming = isCurrentlyStreaming,
+            failedPrompt = failedPrompt
+        )
+    }
+
+    private fun maskApiKey(key: String): String {
+        val clean = key.trim()
+        return if (clean.length <= 8) {
+            "••••••••"
+        } else {
+            "${clean.take(4)}••••${clean.takeLast(4)}"
+        }
+    }
+
+    private fun formatConversationTime(timestampMs: Long): String {
+        return SimpleDateFormat("MMM d, hh:mm a", Locale.US).format(Date(timestampMs))
+    }
+
+    companion object {
+        fun provideFactory(context: Context): ViewModelProvider.Factory {
+            val container = TohidAppContainer.getInstance(context)
+            return provideFactory(
+                chatRepository = container.chatRepository,
+                settingsRepository = container.settingsRepository,
+                voiceRecognizer = container.voiceRecognizer,
+                voiceSynthesizer = container.voiceSynthesizer
+            )
+        }
+
+        fun provideFactory(
+            chatRepository: TohidChatRepository,
+            settingsRepository: SettingsRepository,
+            voiceRecognizer: VoiceRecognizer,
+            voiceSynthesizer: VoiceSynthesizer
+        ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return TohidUiViewModel(
+                    chatRepository = chatRepository,
+                    settingsRepository = settingsRepository,
+                    voiceRecognizer = voiceRecognizer,
+                    voiceSynthesizer = voiceSynthesizer
+                ) as T
+            }
+        }
+    }
+}
