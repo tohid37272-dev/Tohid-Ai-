@@ -1,9 +1,0 @@
-<resources>
-    <string name="app_name">Tohid AI</string>
-    <string name="brand_wordmark">TOHID AI</string>
-    <string name="brand_tagline_bn">আপনার কণ্ঠ, আমার জগৎ</string>
-    <string name="status_start_bn">শুরু করুন</string>
-    <string name="status_listening_bn">শুনছি...</string>
-    <string name="status_speaking_bn">কথা বলছি...</string>
-    <string name="status_sleep_bn">বিশ্রাম মোড</string>
-</resources>
