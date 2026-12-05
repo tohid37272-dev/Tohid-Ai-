@@ -1,6 +1,0 @@
-{
-  "name": "Tohid AI",
-  "description": "Futuristic AI companion UI featuring a realistic male virtual assistant, glassmorphism controls, voice mode, vision preview, chat, notes, and developer tools.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
