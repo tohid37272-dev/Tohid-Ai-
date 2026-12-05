@@ -18,6 +18,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Restore from tohid-ai.zip if root Gradle files missing
+        run: |
+          if [ ! -f "settings.gradle.kts" ] || [ ! -f "build.gradle.kts" ]; then
+            if [ -f "tohid-ai.zip" ]; then
+              echo "Restoring missing project files from tohid-ai.zip..."
+              unzip -n -q tohid-ai.zip
+            fi
+          fi
+
       - name: Set up Temurin Java 17
         uses: actions/setup-java@v4
         with:
