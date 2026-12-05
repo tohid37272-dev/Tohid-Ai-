@@ -625,12 +625,169 @@ fun SettingsScreen(
 
                             Spacer(modifier = Modifier.height(8.dp))
                             SettingsToggleRow(
+                                title = "Auto-Speak Gemini Replies",
+                                subtitle = "Automatically speak every Chat & Voice answer aloud",
+                                checked = uiState.autoSpeakResponses,
+                                onCheckedChange = viewModel::setAutoSpeakResponses,
+                                testTag = "settings_auto_speak_switch"
+                            )
+                            SettingsToggleRow(
+                                title = "Continuous Two-Way Conversation",
+                                subtitle = "Automatically listen again after TOHID finishes speaking",
+                                checked = uiState.continuousConversationEnabled,
+                                onCheckedChange = viewModel::setContinuousConversationEnabled,
+                                testTag = "settings_continuous_voice_switch"
+                            )
+                            SettingsToggleRow(
                                 title = "Hey TOHID Wake Word",
                                 subtitle = "Hands-free voice trigger preference",
                                 checked = uiState.wakeWordEnabled,
                                 onCheckedChange = viewModel::setWakeWordEnabled,
                                 testTag = "settings_wake_word_switch"
                             )
+
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = viewModel::testMaleVoiceOutput,
+                                    border = BorderStroke(1.dp, NeonPink.copy(alpha = 0.7f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("settings_test_male_voice_button")
+                                ) {
+                                    Text(
+                                        text = "ভয়েস টেস্ট করুন",
+                                        fontFamily = HindSiliguriFontFamily,
+                                        fontSize = 12.5.sp,
+                                        color = NeonPink
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = viewModel::stopAssistant,
+                                    border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.65f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("settings_stop_voice_button")
+                                ) {
+                                    Text(
+                                        text = "কথা থামান",
+                                        fontFamily = HindSiliguriFontFamily,
+                                        fontSize = 12.5.sp,
+                                        color = NeonCyan
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            var extUrlInput by remember(uiState.externalTtsEndpointUrl) {
+                                mutableStateOf(uiState.externalTtsEndpointUrl)
+                            }
+                            var extKeyInput by remember(uiState.externalTtsApiKey) {
+                                mutableStateOf(uiState.externalTtsApiKey)
+                            }
+                            var extVoiceInput by remember(uiState.externalTtsVoiceId) {
+                                mutableStateOf(uiState.externalTtsVoiceId)
+                            }
+
+                            Text(
+                                text = "External Male TTS Provider (Optional Fallback)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = TextSecondary
+                            )
+                            Text(
+                                text = "Active Engine: ${uiState.activeVoiceEngineLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCyan
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            SettingsToggleRow(
+                                title = "Use External Male TTS HTTP Engine",
+                                subtitle = "OpenAI-compatible /v1/audio/speech endpoint if device lacks Bengali male voice",
+                                checked = uiState.externalTtsEnabled,
+                                onCheckedChange = { enabled ->
+                                    viewModel.saveExternalTtsConfig(
+                                        enabled = enabled,
+                                        endpointUrl = extUrlInput,
+                                        apiKey = extKeyInput,
+                                        voiceId = extVoiceInput
+                                    )
+                                },
+                                testTag = "settings_external_tts_switch"
+                            )
+
+                            if (uiState.externalTtsEnabled) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = extUrlInput,
+                                    onValueChange = { extUrlInput = it },
+                                    label = { Text("TTS Endpoint URL") },
+                                    placeholder = { Text("https://api.openai.com/v1/audio/speech") },
+                                    singleLine = true,
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = NeonPink,
+                                        unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                                        focusedTextColor = TextPrimary,
+                                        unfocusedTextColor = TextPrimary
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_external_tts_url")
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = extKeyInput,
+                                    onValueChange = { extKeyInput = it },
+                                    label = { Text("External TTS API Key (Optional)") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = NeonPink,
+                                        unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                                        focusedTextColor = TextPrimary,
+                                        unfocusedTextColor = TextPrimary
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_external_tts_key")
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = extVoiceInput,
+                                    onValueChange = { extVoiceInput = it },
+                                    label = { Text("Male Voice ID (e.g. onyx, ash, echo)") },
+                                    singleLine = true,
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = NeonPink,
+                                        unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                                        focusedTextColor = TextPrimary,
+                                        unfocusedTextColor = TextPrimary
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_external_tts_voice")
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Button(
+                                    onClick = {
+                                        viewModel.saveExternalTtsConfig(
+                                            enabled = true,
+                                            endpointUrl = extUrlInput,
+                                            apiKey = extKeyInput,
+                                            voiceId = extVoiceInput
+                                        )
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_save_external_tts_button")
+                                ) {
+                                    Text("External TTS সেভ করুন", fontFamily = HindSiliguriFontFamily, color = Color.White)
+                                }
+                            }
                         }
                     }
 

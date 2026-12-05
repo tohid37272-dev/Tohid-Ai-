@@ -44,6 +44,12 @@ interface CredentialAndPrefsStore {
     val selectedTtsVoiceNameFlow: Flow<String>
     val wakeWordEnabledFlow: Flow<Boolean>
     val voiceRecognitionLanguageFlow: Flow<String>
+    val autoSpeakResponsesFlow: Flow<Boolean>
+    val continuousConversationFlow: Flow<Boolean>
+    val externalTtsEnabledFlow: Flow<Boolean>
+    val externalTtsEndpointFlow: Flow<String>
+    val externalTtsApiKeyFlow: Flow<String>
+    val externalTtsVoiceIdFlow: Flow<String>
 
     suspend fun saveApiKey(rawKey: String)
     suspend fun getApiKey(): String
@@ -59,6 +65,14 @@ interface CredentialAndPrefsStore {
     suspend fun saveSelectedTtsVoiceName(voiceName: String)
     suspend fun saveWakeWordEnabled(enabled: Boolean)
     suspend fun saveVoiceRecognitionLanguage(languageTag: String)
+    suspend fun saveAutoSpeakResponses(enabled: Boolean)
+    suspend fun saveContinuousConversation(enabled: Boolean)
+    suspend fun saveExternalTtsConfig(
+        enabled: Boolean,
+        endpointUrl: String,
+        apiKey: String,
+        voiceId: String
+    )
 }
 
 /**
@@ -87,6 +101,12 @@ class DataStoreCredentialStore(
         val SELECTED_TTS_VOICE_NAME = stringPreferencesKey("selected_tts_voice_name")
         val WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
         val VOICE_RECOGNITION_LANG = stringPreferencesKey("voice_recognition_language")
+        val AUTO_SPEAK_RESPONSES = booleanPreferencesKey("auto_speak_responses")
+        val CONTINUOUS_CONVERSATION = booleanPreferencesKey("continuous_conversation")
+        val EXTERNAL_TTS_ENABLED = booleanPreferencesKey("external_tts_enabled")
+        val EXTERNAL_TTS_ENDPOINT = stringPreferencesKey("external_tts_endpoint")
+        val EXTERNAL_TTS_API_KEY = stringPreferencesKey("encrypted_external_tts_key")
+        val EXTERNAL_TTS_VOICE_ID = stringPreferencesKey("external_tts_voice_id")
     }
 
     private val safeData: Flow<Preferences> = dataStore.data
@@ -141,6 +161,31 @@ class DataStoreCredentialStore(
 
     override val voiceRecognitionLanguageFlow: Flow<String> = safeData.map { prefs ->
         prefs[Keys.VOICE_RECOGNITION_LANG] ?: "auto"
+    }
+
+    override val autoSpeakResponsesFlow: Flow<Boolean> = safeData.map { prefs ->
+        prefs[Keys.AUTO_SPEAK_RESPONSES] ?: true
+    }
+
+    override val continuousConversationFlow: Flow<Boolean> = safeData.map { prefs ->
+        prefs[Keys.CONTINUOUS_CONVERSATION] ?: true
+    }
+
+    override val externalTtsEnabledFlow: Flow<Boolean> = safeData.map { prefs ->
+        prefs[Keys.EXTERNAL_TTS_ENABLED] ?: false
+    }
+
+    override val externalTtsEndpointFlow: Flow<String> = safeData.map { prefs ->
+        prefs[Keys.EXTERNAL_TTS_ENDPOINT].orEmpty()
+    }
+
+    override val externalTtsApiKeyFlow: Flow<String> = safeData.map { prefs ->
+        val encoded = prefs[Keys.EXTERNAL_TTS_API_KEY].orEmpty()
+        if (encoded.isEmpty()) "" else decryptValue(encoded)
+    }
+
+    override val externalTtsVoiceIdFlow: Flow<String> = safeData.map { prefs ->
+        prefs[Keys.EXTERNAL_TTS_VOICE_ID] ?: "onyx"
     }
 
     override suspend fun saveApiKey(rawKey: String) = withContext(Dispatchers.IO) {
@@ -234,6 +279,38 @@ class DataStoreCredentialStore(
         dataStore.edit { prefs ->
             prefs[Keys.VOICE_RECOGNITION_LANG] = languageTag
         }
+    }
+
+    override suspend fun saveAutoSpeakResponses(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[Keys.AUTO_SPEAK_RESPONSES] = enabled
+        }
+    }
+
+    override suspend fun saveContinuousConversation(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[Keys.CONTINUOUS_CONVERSATION] = enabled
+        }
+    }
+
+    override suspend fun saveExternalTtsConfig(
+        enabled: Boolean,
+        endpointUrl: String,
+        apiKey: String,
+        voiceId: String
+    ) = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        dataStore.edit { prefs ->
+            prefs[Keys.EXTERNAL_TTS_ENABLED] = enabled
+            prefs[Keys.EXTERNAL_TTS_ENDPOINT] = endpointUrl.trim()
+            prefs[Keys.EXTERNAL_TTS_VOICE_ID] = voiceId.trim().ifBlank { "onyx" }
+            if (cleanKey.isEmpty()) {
+                prefs.remove(Keys.EXTERNAL_TTS_API_KEY)
+            } else {
+                prefs[Keys.EXTERNAL_TTS_API_KEY] = encryptValue(cleanKey)
+            }
+        }
+        Unit
     }
 
     private fun encryptValue(plainText: String): String {

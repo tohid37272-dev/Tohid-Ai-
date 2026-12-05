@@ -130,6 +130,7 @@ class AndroidVoiceRecognizer(
                     }
                     hasDispatchedSessionResult = true
                     val mapped = mapSpeechErrorToBengali(error)
+                    destroyRecognizerOnly()
                     _state.update {
                         it.copy(
                             isListening = false,
@@ -198,6 +199,7 @@ class AndroidVoiceRecognizer(
     private fun dispatchFinal(transcript: String) {
         if (hasDispatchedSessionResult) return
         hasDispatchedSessionResult = true
+        destroyRecognizerOnly()
         _state.update {
             it.copy(
                 isListening = false,

@@ -52,6 +52,12 @@ class SettingsRepository(
     val selectedTtsVoiceNameFlow: Flow<String> = store.selectedTtsVoiceNameFlow
     val wakeWordEnabledFlow: Flow<Boolean> = store.wakeWordEnabledFlow
     val voiceRecognitionLanguageFlow: Flow<String> = store.voiceRecognitionLanguageFlow
+    val autoSpeakResponsesFlow: Flow<Boolean> = store.autoSpeakResponsesFlow
+    val continuousConversationFlow: Flow<Boolean> = store.continuousConversationFlow
+    val externalTtsEnabledFlow: Flow<Boolean> = store.externalTtsEnabledFlow
+    val externalTtsEndpointFlow: Flow<String> = store.externalTtsEndpointFlow
+    val externalTtsApiKeyFlow: Flow<String> = store.externalTtsApiKeyFlow
+    val externalTtsVoiceIdFlow: Flow<String> = store.externalTtsVoiceIdFlow
 
     suspend fun saveApiKey(rawKey: String) = store.saveApiKey(rawKey)
     suspend fun getApiKey(): String = store.getApiKey()
@@ -67,6 +73,14 @@ class SettingsRepository(
     suspend fun saveSelectedTtsVoiceName(voiceName: String) = store.saveSelectedTtsVoiceName(voiceName)
     suspend fun saveWakeWordEnabled(enabled: Boolean) = store.saveWakeWordEnabled(enabled)
     suspend fun saveVoiceRecognitionLanguage(languageTag: String) = store.saveVoiceRecognitionLanguage(languageTag)
+    suspend fun saveAutoSpeakResponses(enabled: Boolean) = store.saveAutoSpeakResponses(enabled)
+    suspend fun saveContinuousConversation(enabled: Boolean) = store.saveContinuousConversation(enabled)
+    suspend fun saveExternalTtsConfig(
+        enabled: Boolean,
+        endpointUrl: String,
+        apiKey: String,
+        voiceId: String
+    ) = store.saveExternalTtsConfig(enabled, endpointUrl, apiKey, voiceId)
 
     suspend fun testConnection(apiKey: String, modelId: String): Result<String> {
         return geminiClient.testConnection(apiKey, modelId)

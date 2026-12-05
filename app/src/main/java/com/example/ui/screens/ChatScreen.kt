@@ -29,6 +29,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Check
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -86,6 +89,7 @@ import com.example.ui.components.GlassCircleButton
 import com.example.ui.components.MarkdownMessageText
 import com.example.ui.components.TohidBackdrop
 import com.example.ui.components.TohidScreenTopBar
+import com.example.ui.model.AssistantStatus
 import com.example.ui.model.ChatMessage
 import com.example.ui.model.ConversationSummary
 import com.example.ui.model.TohidUiState
@@ -119,6 +123,8 @@ fun ChatScreen(
     onSelectConversation: (String) -> Unit,
     onDeleteConversation: (String) -> Unit,
     onClearConversation: () -> Unit,
+    onToggleAutoSpeak: (Boolean) -> Unit = {},
+    onStopSpeaking: () -> Unit = {},
     onDismissError: () -> Unit = {}
 ) {
     val extended = LocalTohidColors.current
@@ -205,6 +211,29 @@ fun ChatScreen(
                             testTag = "chat_clear_button",
                             onClick = { showClearDialog = true }
                         )
+                    }
+                    item {
+                        if (uiState.assistantStatus == AssistantStatus.SPEAKING || uiState.isVoicePaused) {
+                            ChatActionPill(
+                                icon = Icons.Rounded.StopCircle,
+                                label = "কথা থামান",
+                                accent = NeonPink,
+                                testTag = "chat_stop_speaking_button",
+                                onClick = onStopSpeaking
+                            )
+                        } else {
+                            ChatActionPill(
+                                icon = if (uiState.autoSpeakResponses) {
+                                    Icons.AutoMirrored.Rounded.VolumeUp
+                                } else {
+                                    Icons.AutoMirrored.Rounded.VolumeOff
+                                },
+                                label = if (uiState.autoSpeakResponses) "ভয়েস চালু" else "ভয়েস বন্ধ",
+                                accent = if (uiState.autoSpeakResponses) NeonCyan else TextMuted,
+                                testTag = "chat_auto_speak_toggle",
+                                onClick = { onToggleAutoSpeak(!uiState.autoSpeakResponses) }
+                            )
+                        }
                     }
                     item {
                         ChatActionPill(

@@ -97,6 +97,12 @@ class Phase2AiBrainTest {
         private val ttsVoiceNameState = MutableStateFlow("")
         private val wakeWordState = MutableStateFlow(true)
         private val voiceRecLangState = MutableStateFlow("auto")
+        private val autoSpeakState = MutableStateFlow(true)
+        private val continuousConvState = MutableStateFlow(true)
+        private val externalTtsEnabledState = MutableStateFlow(false)
+        private val externalTtsEndpointState = MutableStateFlow("")
+        private val externalTtsApiKeyState = MutableStateFlow("")
+        private val externalTtsVoiceIdState = MutableStateFlow("onyx")
 
         override val apiKeyFlow: Flow<String> = keyState
         override val selectedModelFlow: Flow<String> = modelState
@@ -110,6 +116,12 @@ class Phase2AiBrainTest {
         override val selectedTtsVoiceNameFlow: Flow<String> = ttsVoiceNameState
         override val wakeWordEnabledFlow: Flow<Boolean> = wakeWordState
         override val voiceRecognitionLanguageFlow: Flow<String> = voiceRecLangState
+        override val autoSpeakResponsesFlow: Flow<Boolean> = autoSpeakState
+        override val continuousConversationFlow: Flow<Boolean> = continuousConvState
+        override val externalTtsEnabledFlow: Flow<Boolean> = externalTtsEnabledState
+        override val externalTtsEndpointFlow: Flow<String> = externalTtsEndpointState
+        override val externalTtsApiKeyFlow: Flow<String> = externalTtsApiKeyState
+        override val externalTtsVoiceIdFlow: Flow<String> = externalTtsVoiceIdState
 
         override suspend fun saveApiKey(rawKey: String) {
             keyState.value = rawKey.trim()
@@ -163,6 +175,26 @@ class Phase2AiBrainTest {
 
         override suspend fun saveVoiceRecognitionLanguage(languageTag: String) {
             voiceRecLangState.value = languageTag
+        }
+
+        override suspend fun saveAutoSpeakResponses(enabled: Boolean) {
+            autoSpeakState.value = enabled
+        }
+
+        override suspend fun saveContinuousConversation(enabled: Boolean) {
+            continuousConvState.value = enabled
+        }
+
+        override suspend fun saveExternalTtsConfig(
+            enabled: Boolean,
+            endpointUrl: String,
+            apiKey: String,
+            voiceId: String
+        ) {
+            externalTtsEnabledState.value = enabled
+            externalTtsEndpointState.value = endpointUrl.trim()
+            externalTtsApiKeyState.value = apiKey.trim()
+            externalTtsVoiceIdState.value = voiceId.trim().ifBlank { "onyx" }
         }
     }
 

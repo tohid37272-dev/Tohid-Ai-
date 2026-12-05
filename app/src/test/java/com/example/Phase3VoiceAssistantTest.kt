@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import android.media.AudioManager
 import android.os.Looper
 import android.speech.SpeechRecognizer
 import androidx.compose.ui.test.assertIsDisplayed
@@ -26,7 +27,11 @@ import com.example.ui.model.MicPermissionState
 import com.example.ui.model.TohidUiViewModel
 import com.example.ui.theme.TohidAiTheme
 import com.example.voice.AndroidVoiceRecognizer
+import com.example.voice.AndroidVoiceSynthesizer
+import com.example.voice.ExternalTtsConfig
+import com.example.voice.ExternalVoicePlayer
 import com.example.voice.MaleVoiceSelector
+import com.example.voice.OkHttpExternalVoicePlayer
 import com.example.voice.SpeechRecognizerState
 import com.example.voice.SpeechTextFormatter
 import com.example.voice.TtsEngineState
@@ -52,6 +57,7 @@ import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
+import java.time.Duration
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -89,18 +95,18 @@ class Phase3VoiceAssistantTest {
     }
 
     private fun pumpMainLooper(delayMs: Long = 80L) {
-        Thread.sleep(delayMs)
-        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        Thread.sleep(20L)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(delayMs))
     }
 
     private fun waitUntil(timeoutMs: Long = 3000L, condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(40L))
             if (condition()) return
-            Thread.sleep(30L)
+            Thread.sleep(25L)
         }
-        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(40L))
         assertTrue("Condition was not satisfied within ${timeoutMs}ms", condition())
     }
 
@@ -511,6 +517,188 @@ class Phase3VoiceAssistantTest {
         assertEquals("এখন সব ঠিক আছে!", synthesizer.lastSpokenText)
     }
 
+    @Test
+    fun test11_typedChatMessageAutomaticallySpeaksResponseWithoutAutoRelisten() {
+        httpServer.createContext("/v1beta/models/gemini-2.5-flash:streamGenerateContent") { exchange ->
+            val sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"আমার নাম TOHID AI।\"}]}}]}\n\n"
+                .toByteArray(StandardCharsets.UTF_8)
+            exchange.sendResponseHeaders(200, sse.size.toLong())
+            exchange.responseBody.use { it.write(sse) }
+        }
+
+        val recognizer = FakeVoiceRecognizer()
+        val synthesizer = FakeVoiceSynthesizer()
+        val vm = createViewModel(recognizer = recognizer, synthesizer = synthesizer)
+        vm.syncMicPermissionState(granted = true, shouldShowRationale = false)
+
+        // Scenario 1: User types "তোমার নাম কি?" -> displays response AND automatically speaks aloud
+        vm.updateChatInput("তোমার নাম কি?")
+        vm.sendMessage()
+
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.SPEAKING }
+        assertEquals("আমার নাম TOHID AI।", synthesizer.lastSpokenText)
+        assertEquals(1, synthesizer.speakCount)
+        assertTrue(vm.uiState.value.chatMessages.any { !it.isFromUser && it.text.contains("TOHID AI") })
+
+        // Completing typed chat speech must NOT open the microphone automatically
+        synthesizer.completeSpeaking()
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.IDLE }
+        pumpMainLooper(460)
+        assertEquals(AssistantStatus.IDLE, vm.uiState.value.assistantStatus)
+        assertEquals(0, recognizer.startCount)
+
+        // When auto-speak is disabled, typed chat skips speech
+        vm.setAutoSpeakResponses(false)
+        vm.updateChatInput("দ্বিতীয় প্রশ্ন")
+        vm.sendMessage()
+        waitUntil { vm.uiState.value.chatMessages.any { it.text == "দ্বিতীয় প্রশ্ন" } && !vm.uiState.value.isStreaming }
+        assertEquals(1, synthesizer.speakCount)
+    }
+
+    @Test
+    fun test12_continuousTwoWayVoiceLoopAutoRelistensAndRespectsStop() {
+        val turnCounter = AtomicInteger(0)
+        httpServer.createContext("/v1beta/models/gemini-2.5-flash:streamGenerateContent") { exchange ->
+            val turn = turnCounter.incrementAndGet()
+            val reply = if (turn == 1) {
+                "আমি খুব ভালো আছি, ধন্যবাদ!"
+            } else {
+                "Kotlin is concise and null-safe."
+            }
+            val sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"$reply\"}]}}]}\n\n"
+                .toByteArray(StandardCharsets.UTF_8)
+            exchange.sendResponseHeaders(200, sse.size.toLong())
+            exchange.responseBody.use { it.write(sse) }
+        }
+
+        val recognizer = FakeVoiceRecognizer()
+        val synthesizer = FakeVoiceSynthesizer()
+        val vm = createViewModel(recognizer = recognizer, synthesizer = synthesizer)
+
+        // Turn 1: User taps Mic and speaks Bengali ("তুমি কেমন আছো?")
+        vm.onVoiceMicTriggered(hasMicPermission = true, shouldShowRationale = false) {}
+        assertEquals(1, recognizer.startCount)
+        assertEquals(AssistantStatus.LISTENING, vm.uiState.value.assistantStatus)
+
+        recognizer.emitFinal("তুমি কেমন আছো?")
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.SPEAKING }
+        assertEquals("আমি খুব ভালো আছি, ধন্যবাদ!", synthesizer.lastSpokenText)
+
+        // Scenario 5: After speaking finishes, continuous two-way mode automatically re-enters LISTENING
+        synthesizer.completeSpeaking()
+        waitUntil(timeoutMs = 1500L) {
+            vm.uiState.value.assistantStatus == AssistantStatus.LISTENING && recognizer.startCount == 2
+        }
+
+        // Scenario 3: Turn 2 in English during continuous conversation
+        recognizer.emitFinal("Tell me about Kotlin")
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.SPEAKING }
+        assertEquals("Kotlin is concise and null-safe.", synthesizer.lastSpokenText)
+
+        // Scenario 4: Stop immediately cancels speech and prevents further relistening
+        vm.stopAssistant()
+        assertTrue(synthesizer.stopCalled)
+        assertTrue(recognizer.cancelCalled)
+        assertEquals(AssistantStatus.IDLE, vm.uiState.value.assistantStatus)
+        pumpMainLooper(480)
+        assertEquals(AssistantStatus.IDLE, vm.uiState.value.assistantStatus)
+        assertEquals(2, recognizer.startCount)
+
+        // Single-turn mode does NOT auto-relisten after speech finishes
+        vm.setContinuousConversationEnabled(false)
+        vm.onVoiceMicTriggered(hasMicPermission = true, shouldShowRationale = false) {}
+        assertEquals(3, recognizer.startCount)
+        recognizer.emitFinal("একবার বলো")
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.SPEAKING }
+        synthesizer.completeSpeaking()
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.IDLE }
+        pumpMainLooper(460)
+        assertEquals(AssistantStatus.IDLE, vm.uiState.value.assistantStatus)
+        assertEquals(3, recognizer.startCount)
+    }
+
+    @Test
+    fun test13_externalMaleTtsProviderAndMutedVolumeCheck() {
+        val capturedAuth = StringBuilder()
+        val capturedBody = StringBuilder()
+        httpServer.createContext("/v1/audio/speech") { exchange ->
+            capturedAuth.append(exchange.requestHeaders.getFirst("Authorization").orEmpty())
+            capturedBody.append(exchange.requestBody.bufferedReader().readText())
+            val fakeMp3 = byteArrayOf(0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00)
+            exchange.responseHeaders.add("Content-Type", "audio/mpeg")
+            exchange.sendResponseHeaders(200, fakeMp3.size.toLong())
+            exchange.responseBody.use { it.write(fakeMp3) }
+        }
+
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+
+        val externalRequested = AtomicBoolean(false)
+        val fakeExternalPlayer = object : ExternalVoicePlayer {
+            override suspend fun synthesizeAndPlay(
+                config: ExternalTtsConfig,
+                text: String,
+                speechRate: Float,
+                onStart: () -> Unit,
+                onCompleted: () -> Unit,
+                onError: (String) -> Unit
+            ): Boolean {
+                externalRequested.set(true)
+                onStart()
+                onCompleted()
+                return true
+            }
+
+            override fun pause() = Unit
+            override fun resume(): Boolean = false
+            override fun stop() = Unit
+            override fun release() = Unit
+        }
+
+        val realSynthesizer = AndroidVoiceSynthesizer(context, fakeExternalPlayer)
+        realSynthesizer.configureExternalProvider(
+            ExternalTtsConfig(
+                enabled = true,
+                endpointUrl = "http://127.0.0.1:${httpServer.address.port}/v1/audio/speech",
+                apiKey = "ext-secret",
+                voiceId = "onyx"
+            )
+        )
+        assertTrue(realSynthesizer.state.value.activeEngineLabel.contains("onyx"))
+
+        val completed = AtomicBoolean(false)
+        realSynthesizer.speak(
+            text = "হ্যালো তৌহিদ",
+            preferredLanguage = "English & বাংলা",
+            speechRate = 1.0f,
+            pitch = 0.92f,
+            onCompleted = { completed.set(true) }
+        )
+        waitUntil { externalRequested.get() && completed.get() }
+        // Because media volume was set to 0, synthesizer surfaces a clear muted warning instead of silent failure
+        assertTrue(realSynthesizer.state.value.errorMessage.orEmpty().contains("ভলিউম"))
+
+        // Also verify OkHttpExternalVoicePlayer sends valid OpenAI-compatible male payload to HTTP server
+        val httpPlayer = OkHttpExternalVoicePlayer(context)
+        val fetchResult = httpPlayer.fetchAudioBytes(
+            config = ExternalTtsConfig(
+                enabled = true,
+                endpointUrl = "http://127.0.0.1:${httpServer.address.port}/v1/audio/speech",
+                apiKey = "ext-secret",
+                voiceId = "onyx"
+            ),
+            text = "Testing male voice",
+            speechRate = 1.05f
+        )
+        assertTrue(fetchResult.isSuccess)
+        assertEquals("Bearer ext-secret", capturedAuth.toString())
+        assertTrue(capturedBody.toString().contains("\"voice\":\"onyx\""))
+        assertTrue(capturedBody.toString().contains("\"input\":\"Testing male voice\""))
+
+        httpPlayer.release()
+        realSynthesizer.release()
+    }
+
     // ---- Test Fakes ----
 
     private class FakeVoiceRecognizer(
@@ -522,6 +710,7 @@ class Phase3VoiceAssistantTest {
         private var onFinal: ((String) -> Unit)? = null
         private var onErr: ((String) -> Unit)? = null
 
+        var startCount = 0
         var stopListeningCalled = false
         var cancelCalled = false
 
@@ -530,6 +719,7 @@ class Phase3VoiceAssistantTest {
             onFinalResult: (String) -> Unit,
             onError: (String) -> Unit
         ) {
+            startCount += 1
             onStarted(languageMode)
             onFinal = onFinalResult
             onErr = onError
@@ -581,6 +771,7 @@ class Phase3VoiceAssistantTest {
         var lastSpokenText: String? = null
         var lastSpeechRate: Float = 0f
         var lastPitch: Float = 0f
+        var speakCount: Int = 0
         var pauseCalled = false
         var resumeCalled = false
         var stopCalled = false
@@ -593,6 +784,7 @@ class Phase3VoiceAssistantTest {
             pitch: Float,
             onCompleted: () -> Unit
         ) {
+            speakCount += 1
             lastSpokenText = text
             lastSpeechRate = speechRate
             lastPitch = pitch
@@ -647,6 +839,12 @@ class Phase3VoiceAssistantTest {
         private val ttsVoiceNameState = MutableStateFlow("")
         private val wakeWordState = MutableStateFlow(true)
         private val voiceRecLangState = MutableStateFlow("auto")
+        private val autoSpeakState = MutableStateFlow(true)
+        private val continuousConvState = MutableStateFlow(true)
+        private val externalTtsEnabledState = MutableStateFlow(false)
+        private val externalTtsEndpointState = MutableStateFlow("")
+        private val externalTtsApiKeyState = MutableStateFlow("")
+        private val externalTtsVoiceIdState = MutableStateFlow("onyx")
 
         override val apiKeyFlow: Flow<String> = keyState
         override val selectedModelFlow: Flow<String> = modelState
@@ -660,6 +858,12 @@ class Phase3VoiceAssistantTest {
         override val selectedTtsVoiceNameFlow: Flow<String> = ttsVoiceNameState
         override val wakeWordEnabledFlow: Flow<Boolean> = wakeWordState
         override val voiceRecognitionLanguageFlow: Flow<String> = voiceRecLangState
+        override val autoSpeakResponsesFlow: Flow<Boolean> = autoSpeakState
+        override val continuousConversationFlow: Flow<Boolean> = continuousConvState
+        override val externalTtsEnabledFlow: Flow<Boolean> = externalTtsEnabledState
+        override val externalTtsEndpointFlow: Flow<String> = externalTtsEndpointState
+        override val externalTtsApiKeyFlow: Flow<String> = externalTtsApiKeyState
+        override val externalTtsVoiceIdFlow: Flow<String> = externalTtsVoiceIdState
 
         override suspend fun saveApiKey(rawKey: String) {
             keyState.value = rawKey.trim()
@@ -713,6 +917,26 @@ class Phase3VoiceAssistantTest {
 
         override suspend fun saveVoiceRecognitionLanguage(languageTag: String) {
             voiceRecLangState.value = languageTag
+        }
+
+        override suspend fun saveAutoSpeakResponses(enabled: Boolean) {
+            autoSpeakState.value = enabled
+        }
+
+        override suspend fun saveContinuousConversation(enabled: Boolean) {
+            continuousConvState.value = enabled
+        }
+
+        override suspend fun saveExternalTtsConfig(
+            enabled: Boolean,
+            endpointUrl: String,
+            apiKey: String,
+            voiceId: String
+        ) {
+            externalTtsEnabledState.value = enabled
+            externalTtsEndpointState.value = endpointUrl.trim()
+            externalTtsApiKeyState.value = apiKey.trim()
+            externalTtsVoiceIdState.value = voiceId.trim().ifBlank { "onyx" }
         }
     }
 }

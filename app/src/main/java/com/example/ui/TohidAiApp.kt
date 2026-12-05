@@ -230,6 +230,8 @@ fun TohidAiApp(
                     onSelectConversation = viewModel::selectConversation,
                     onDeleteConversation = viewModel::deleteConversation,
                     onClearConversation = viewModel::clearActiveConversation,
+                    onToggleAutoSpeak = viewModel::setAutoSpeakResponses,
+                    onStopSpeaking = viewModel::stopAssistant,
                     onDismissError = viewModel::dismissChatError
                 )
             }
@@ -242,11 +244,9 @@ fun TohidAiApp(
                     onMicClick = triggerVoiceMic,
                     onPauseResumeSpeech = viewModel::pauseOrResumeVoiceSpeech,
                     onCycleRecognitionLanguage = viewModel::cycleVoiceRecognitionLanguage,
+                    onToggleContinuousMode = viewModel::setContinuousConversationEnabled,
                     onOpenSettings = { navigateTo(TohidRoutes.SETTINGS) },
-                    onStopVoice = {
-                        viewModel.stopAssistant()
-                        navigateBackToHome()
-                    }
+                    onStopVoice = viewModel::stopAssistant
                 )
             }
 

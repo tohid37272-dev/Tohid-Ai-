@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AllInclusive
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Mic
@@ -86,6 +87,7 @@ fun VoiceAssistantScreen(
     onMicClick: () -> Unit,
     onPauseResumeSpeech: () -> Unit,
     onCycleRecognitionLanguage: () -> Unit,
+    onToggleContinuousMode: (Boolean) -> Unit = {},
     onOpenSettings: () -> Unit,
     onStopVoice: () -> Unit
 ) {
@@ -209,6 +211,43 @@ fun VoiceAssistantScreen(
                                     text = langLabel,
                                     fontFamily = HindSiliguriFontFamily,
                                     fontSize = 12.sp,
+                                    color = TextPrimary
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = { onToggleContinuousMode(!uiState.continuousConversationEnabled) },
+                            shape = RoundedCornerShape(50),
+                            color = if (uiState.continuousConversationEnabled) {
+                                NeonPurple.copy(alpha = 0.22f)
+                            } else {
+                                extended.glassSurface
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (uiState.continuousConversationEnabled) {
+                                    SolidColor(NeonPurple)
+                                } else {
+                                    extended.subtleBorderBrush
+                                }
+                            ),
+                            modifier = Modifier.testTag("voice_continuous_toggle")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AllInclusive,
+                                    contentDescription = "Toggle continuous voice conversation",
+                                    tint = if (uiState.continuousConversationEnabled) NeonPink else TextSecondary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (uiState.continuousConversationEnabled) "Auto Loop" else "Single Turn",
+                                    style = MaterialTheme.typography.labelSmall,
                                     color = TextPrimary
                                 )
                             }

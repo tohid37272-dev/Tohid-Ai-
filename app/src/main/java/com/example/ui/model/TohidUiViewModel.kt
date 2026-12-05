@@ -12,9 +12,11 @@ import com.example.data.repository.ChatStreamProgress
 import com.example.data.repository.SettingsRepository
 import com.example.data.repository.TohidAppContainer
 import com.example.data.repository.TohidChatRepository
+import com.example.voice.ExternalTtsConfig
 import com.example.voice.VoiceRecognizer
 import com.example.voice.VoiceSynthesizer
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -59,6 +61,13 @@ data class TohidUiState(
     val bengaliMaleVoiceWarning: String? = null,
     val micPermissionState: MicPermissionState = MicPermissionState.UNKNOWN,
     val showMicRationaleDialog: Boolean = false,
+    val autoSpeakResponses: Boolean = true,
+    val continuousConversationEnabled: Boolean = true,
+    val activeVoiceEngineLabel: String = "Android Male TTS",
+    val externalTtsEnabled: Boolean = false,
+    val externalTtsEndpointUrl: String = "",
+    val externalTtsApiKey: String = "",
+    val externalTtsVoiceId: String = "onyx",
     // Notes & Vision preview state
     val notes: List<NoteItem> = defaultNotes,
     val noteSearchQuery: String = "",
@@ -125,9 +134,11 @@ class TohidUiViewModel(
 
     private var messageObserverJob: Job? = null
     private var streamingJob: Job? = null
+    private var continuousListenJob: Job? = null
     private var liveStreamingText: String = ""
 
     private var isVoiceRequestInProgress: Boolean = false
+    private var isUserInitiatedStopOrSleep: Boolean = false
     private var lastSubmittedVoicePrompt: String = ""
     private var lastSubmittedVoiceTimestampMs: Long = 0L
     private var pendingVoiceStartAfterPermission: Boolean = false
@@ -230,6 +241,46 @@ class TohidUiViewModel(
         }
 
         viewModelScope.launch {
+            settingsRepository.autoSpeakResponsesFlow.collect { enabled ->
+                _uiState.update { it.copy(autoSpeakResponses = enabled) }
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.continuousConversationFlow.collect { enabled ->
+                _uiState.update { it.copy(continuousConversationEnabled = enabled) }
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.externalTtsEnabledFlow.collect { enabled ->
+                _uiState.update { it.copy(externalTtsEnabled = enabled) }
+                pushExternalTtsConfigToSynthesizer()
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.externalTtsEndpointFlow.collect { url ->
+                _uiState.update { it.copy(externalTtsEndpointUrl = url) }
+                pushExternalTtsConfigToSynthesizer()
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.externalTtsApiKeyFlow.collect { key ->
+                _uiState.update { it.copy(externalTtsApiKey = key) }
+                pushExternalTtsConfigToSynthesizer()
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.externalTtsVoiceIdFlow.collect { voiceId ->
+                _uiState.update { it.copy(externalTtsVoiceId = voiceId) }
+                pushExternalTtsConfigToSynthesizer()
+            }
+        }
+
+        viewModelScope.launch {
             chatRepository.observeConversations().collect { entities ->
                 val summaries = entities.map { entity ->
                     ConversationSummary(
@@ -297,11 +348,24 @@ class TohidUiViewModel(
                         selectedTtsVoiceName = ttsState.selectedVoiceName.ifBlank { state.selectedTtsVoiceName },
                         bengaliMaleVoiceWarning = ttsState.bengaliMaleVoiceWarning,
                         voiceErrorMessage = ttsState.errorMessage ?: state.voiceErrorMessage,
+                        activeVoiceEngineLabel = ttsState.activeEngineLabel,
                         assistantStatus = nextStatus
                     )
                 }
             }
         }
+    }
+
+    private fun pushExternalTtsConfigToSynthesizer() {
+        val state = _uiState.value
+        voiceSynthesizer.configureExternalProvider(
+            ExternalTtsConfig(
+                enabled = state.externalTtsEnabled,
+                endpointUrl = state.externalTtsEndpointUrl,
+                apiKey = state.externalTtsApiKey,
+                voiceId = state.externalTtsVoiceId
+            )
+        )
     }
 
     private fun initializeActiveConversation() {
@@ -460,6 +524,9 @@ class TohidUiViewModel(
     }
 
     private fun startVoiceListeningInternal() {
+        continuousListenJob?.cancel()
+        voiceSynthesizer.stop()
+        isUserInitiatedStopOrSleep = false
         val languageMode = effectiveRecognitionLanguage()
         _uiState.update {
             it.copy(
@@ -499,6 +566,7 @@ class TohidUiViewModel(
         }
 
         isVoiceRequestInProgress = true
+        isUserInitiatedStopOrSleep = false
         lastSubmittedVoicePrompt = clean
         lastSubmittedVoiceTimestampMs = now
 
@@ -582,22 +650,9 @@ class TohidUiViewModel(
 
                 val answer = completedText.orEmpty().trim()
                 if (answer.isNotEmpty() && _uiState.value.assistantStatus != AssistantStatus.SLEEP) {
-                    val stateSnap = _uiState.value
-                    _uiState.update { it.copy(assistantStatus = AssistantStatus.SPEAKING) }
-                    voiceSynthesizer.speak(
+                    speakAssistantResponse(
                         text = answer,
-                        preferredLanguage = stateSnap.preferredLanguage,
-                        speechRate = stateSnap.voiceSpeed,
-                        pitch = stateSnap.voicePitch,
-                        onCompleted = {
-                            _uiState.update { current ->
-                                if (current.assistantStatus == AssistantStatus.SPEAKING) {
-                                    current.copy(assistantStatus = AssistantStatus.IDLE)
-                                } else {
-                                    current
-                                }
-                            }
-                        }
+                        triggerContinuousListenAfter = true
                     )
                 } else if (_uiState.value.assistantStatus == AssistantStatus.PROCESSING) {
                     _uiState.update { it.copy(assistantStatus = AssistantStatus.IDLE) }
@@ -620,7 +675,62 @@ class TohidUiViewModel(
         }
     }
 
+    private fun speakAssistantResponse(
+        text: String,
+        triggerContinuousListenAfter: Boolean
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val stateSnap = _uiState.value
+        if (stateSnap.assistantStatus == AssistantStatus.SLEEP) return
+
+        _uiState.update {
+            it.copy(
+                assistantStatus = AssistantStatus.SPEAKING,
+                voiceResponsePreview = clean
+            )
+        }
+        voiceSynthesizer.speak(
+            text = clean,
+            preferredLanguage = stateSnap.preferredLanguage,
+            speechRate = stateSnap.voiceSpeed,
+            pitch = stateSnap.voicePitch,
+            onCompleted = {
+                _uiState.update { current ->
+                    if (current.assistantStatus == AssistantStatus.SPEAKING) {
+                        current.copy(assistantStatus = AssistantStatus.IDLE)
+                    } else {
+                        current
+                    }
+                }
+                val latest = _uiState.value
+                if (triggerContinuousListenAfter &&
+                    latest.continuousConversationEnabled &&
+                    latest.micPermissionState == MicPermissionState.GRANTED &&
+                    !isUserInitiatedStopOrSleep &&
+                    latest.assistantStatus != AssistantStatus.SLEEP
+                ) {
+                    continuousListenJob?.cancel()
+                    continuousListenJob = viewModelScope.launch {
+                        // Brief acoustic tail delay so speaker output finishes before mic re-opens
+                        delay(380L)
+                        val afterDelay = _uiState.value
+                        if (!isUserInitiatedStopOrSleep &&
+                            afterDelay.continuousConversationEnabled &&
+                            afterDelay.assistantStatus == AssistantStatus.IDLE &&
+                            afterDelay.micPermissionState == MicPermissionState.GRANTED
+                        ) {
+                            startVoiceListeningInternal()
+                        }
+                    }
+                }
+            }
+        )
+    }
+
     fun stopListeningOnly() {
+        isUserInitiatedStopOrSleep = true
+        continuousListenJob?.cancel()
         voiceRecognizer.stopListening()
         _uiState.update {
             if (it.assistantStatus == AssistantStatus.LISTENING) {
@@ -635,6 +745,7 @@ class TohidUiViewModel(
         val state = _uiState.value
         when {
             state.assistantStatus == AssistantStatus.SPEAKING -> {
+                continuousListenJob?.cancel()
                 voiceSynthesizer.pause()
                 _uiState.update { it.copy(isVoicePaused = true, assistantStatus = AssistantStatus.IDLE) }
             }
@@ -648,8 +759,11 @@ class TohidUiViewModel(
     fun toggleSleepMode() {
         val current = _uiState.value.assistantStatus
         if (current == AssistantStatus.SLEEP) {
+            isUserInitiatedStopOrSleep = false
             _uiState.update { it.copy(assistantStatus = AssistantStatus.IDLE) }
         } else {
+            isUserInitiatedStopOrSleep = true
+            continuousListenJob?.cancel()
             voiceRecognizer.cancel()
             if (current == AssistantStatus.SPEAKING) {
                 voiceSynthesizer.pause()
@@ -670,6 +784,8 @@ class TohidUiViewModel(
     }
 
     fun stopAssistant() {
+        isUserInitiatedStopOrSleep = true
+        continuousListenJob?.cancel()
         voiceRecognizer.cancel()
         voiceSynthesizer.stop()
         streamingJob?.cancel()
@@ -687,7 +803,9 @@ class TohidUiViewModel(
     }
 
     fun onAppBackgrounded() {
-        // Immediately stop microphone resources when app leaves foreground
+        // Immediately stop microphone resources & continuous loop when app leaves foreground
+        isUserInitiatedStopOrSleep = true
+        continuousListenJob?.cancel()
         voiceRecognizer.cancel()
         if (_uiState.value.assistantStatus == AssistantStatus.SPEAKING) {
             voiceSynthesizer.pause()
@@ -799,6 +917,9 @@ class TohidUiViewModel(
     }
 
     private suspend fun collectStreamProgress(flow: Flow<ChatStreamProgress>) {
+        continuousListenJob?.cancel()
+        voiceSynthesizer.stop()
+        isUserInitiatedStopOrSleep = false
         liveStreamingText = ""
         flow.collect { progress ->
             when (progress) {
@@ -852,6 +973,17 @@ class TohidUiViewModel(
                                     msg
                                 }
                             }
+                        )
+                    }
+                    // Automatically speak Gemini replies aloud when auto-speak is enabled
+                    val snap = _uiState.value
+                    if (snap.autoSpeakResponses &&
+                        snap.assistantStatus != AssistantStatus.SLEEP &&
+                        progress.fullText.isNotBlank()
+                    ) {
+                        speakAssistantResponse(
+                            text = progress.fullText,
+                            triggerContinuousListenAfter = false
                         )
                     }
                 }
@@ -1135,8 +1267,57 @@ class TohidUiViewModel(
         _uiState.update { it.copy(privateSessionLock = enabled) }
     }
 
+    fun setAutoSpeakResponses(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.saveAutoSpeakResponses(enabled) }
+        if (!enabled && _uiState.value.assistantStatus == AssistantStatus.SPEAKING) {
+            voiceSynthesizer.stop()
+        }
+        _uiState.update { it.copy(autoSpeakResponses = enabled) }
+    }
+
+    fun setContinuousConversationEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.saveContinuousConversation(enabled) }
+        if (!enabled) {
+            continuousListenJob?.cancel()
+        }
+        _uiState.update { it.copy(continuousConversationEnabled = enabled) }
+    }
+
+    fun saveExternalTtsConfig(
+        enabled: Boolean,
+        endpointUrl: String,
+        apiKey: String,
+        voiceId: String
+    ) {
+        val cleanUrl = endpointUrl.trim()
+        val cleanKey = apiKey.trim()
+        val cleanVoice = voiceId.trim().ifBlank { "onyx" }
+        viewModelScope.launch {
+            settingsRepository.saveExternalTtsConfig(enabled, cleanUrl, cleanKey, cleanVoice)
+        }
+        _uiState.update {
+            it.copy(
+                externalTtsEnabled = enabled,
+                externalTtsEndpointUrl = cleanUrl,
+                externalTtsApiKey = cleanKey,
+                externalTtsVoiceId = cleanVoice
+            )
+        }
+        pushExternalTtsConfigToSynthesizer()
+    }
+
+    fun testMaleVoiceOutput() {
+        val sample = if (_uiState.value.preferredLanguage == "English") {
+            "Hello! I am TOHID AI, your intelligent male companion. My voice output is active."
+        } else {
+            "আসসালামু আলাইকুম! আমি তৌহিদ এআই। আমার পুরুষ কণ্ঠের ভয়েস আউটপুট এখন সঠিকভাবে কাজ করছে।"
+        }
+        speakAssistantResponse(text = sample, triggerContinuousListenAfter = false)
+    }
+
     override fun onCleared() {
         super.onCleared()
+        continuousListenJob?.cancel()
         voiceRecognizer.release()
         voiceSynthesizer.release()
     }
