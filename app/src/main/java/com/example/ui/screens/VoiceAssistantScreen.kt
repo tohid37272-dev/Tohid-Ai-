@@ -97,7 +97,7 @@ fun VoiceAssistantScreen(
     val ringScale by infiniteTransition.animateFloat(
         initialValue = 0.94f,
         targetValue = when (activeStatus) {
-            AssistantStatus.IDLE, AssistantStatus.SLEEP -> 1.02f
+            AssistantStatus.IDLE, AssistantStatus.SLEEP, AssistantStatus.ERROR -> 1.02f
             AssistantStatus.LISTENING -> 1.12f + uiState.voiceRmsLevel * 0.08f
             else -> 1.14f
         },
@@ -115,7 +115,9 @@ fun VoiceAssistantScreen(
         targetValue = when (activeStatus) {
             AssistantStatus.LISTENING -> NeonCyan
             AssistantStatus.PROCESSING -> NeonPurple
+            AssistantStatus.GENERATING_VOICE -> Color(0xFF38BDF8)
             AssistantStatus.SPEAKING -> NeonPink
+            AssistantStatus.ERROR -> Color(0xFFFB7185)
             else -> OnlineEmerald
         },
         label = "voice_status_color"
@@ -157,8 +159,8 @@ fun VoiceAssistantScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         VoiceStateIndicatorPill(
                             label = "Listening",
@@ -171,6 +173,12 @@ fun VoiceAssistantScreen(
                             selected = activeStatus == AssistantStatus.PROCESSING,
                             accent = NeonPurple,
                             modifier = Modifier.testTag("voice_state_processing")
+                        )
+                        VoiceStateIndicatorPill(
+                            label = "Voice Gen",
+                            selected = activeStatus == AssistantStatus.GENERATING_VOICE,
+                            accent = Color(0xFF38BDF8),
+                            modifier = Modifier.testTag("voice_state_generating")
                         )
                         VoiceStateIndicatorPill(
                             label = "Speaking",
@@ -345,7 +353,8 @@ fun VoiceAssistantScreen(
                                     )
                             ) {
                                 when (activeStatus) {
-                                    AssistantStatus.PROCESSING -> {
+                                    AssistantStatus.PROCESSING,
+                                    AssistantStatus.GENERATING_VOICE -> {
                                         CircularProgressIndicator(
                                             color = Color.White,
                                             strokeWidth = 3.dp,
@@ -391,7 +400,9 @@ fun VoiceAssistantScreen(
                         text = when {
                             activeStatus == AssistantStatus.LISTENING -> "Listening to you..."
                             activeStatus == AssistantStatus.PROCESSING -> "Thinking with Gemini..."
+                            activeStatus == AssistantStatus.GENERATING_VOICE -> "Generating Voice..."
                             activeStatus == AssistantStatus.SPEAKING -> "TOHID is speaking..."
+                            activeStatus == AssistantStatus.ERROR -> "Voice error occurred"
                             uiState.isVoicePaused -> "Speech paused"
                             else -> "Tap mic to speak"
                         },
@@ -443,6 +454,8 @@ fun VoiceAssistantScreen(
                                     } else {
                                         "আপনার কথা: \"${uiState.voiceTranscript}\""
                                     }
+                                activeStatus == AssistantStatus.GENERATING_VOICE ->
+                                    uiState.voiceResponsePreview.ifBlank { "ভয়েস অডিও তৈরি হচ্ছে..." }
                                 activeStatus == AssistantStatus.SPEAKING || uiState.isVoicePaused ->
                                     uiState.voiceResponsePreview.ifBlank { uiState.voiceTranscript }
                                 uiState.voiceResponsePreview.isNotBlank() ->
@@ -578,9 +591,10 @@ private fun VoiceStateIndicatorPill(
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelMedium,
             color = if (selected) TextPrimary else TextSecondary,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
         )
     }
 }

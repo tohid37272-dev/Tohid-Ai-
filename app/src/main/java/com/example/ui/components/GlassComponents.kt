@@ -260,9 +260,10 @@ fun AudioWaveVisualizer(
             animation = tween(
                 durationMillis = when (status) {
                     AssistantStatus.SPEAKING -> 850
+                    AssistantStatus.GENERATING_VOICE -> 920
                     AssistantStatus.PROCESSING -> 1050
                     AssistantStatus.LISTENING -> 1180
-                    AssistantStatus.IDLE -> 2400
+                    AssistantStatus.IDLE, AssistantStatus.ERROR -> 2400
                     AssistantStatus.SLEEP -> 3600
                 },
                 easing = FastOutSlowInEasing
@@ -284,11 +285,13 @@ fun AudioWaveVisualizer(
             val wave = when (status) {
                 AssistantStatus.SPEAKING ->
                     0.35f + 0.65f * kotlin.math.abs(sin(phase * 1.4f + i * 0.55f))
+                AssistantStatus.GENERATING_VOICE ->
+                    0.28f + 0.48f * kotlin.math.abs(sin(phase * 1.15f + i * 0.46f))
                 AssistantStatus.PROCESSING ->
                     0.30f + 0.52f * kotlin.math.abs(sin(phase * 1.2f + i * 0.48f))
                 AssistantStatus.LISTENING ->
                     (0.24f + 0.68f * kotlin.math.abs(sin(phase + i * 0.42f))) * rmsBoost
-                AssistantStatus.IDLE ->
+                AssistantStatus.IDLE, AssistantStatus.ERROR ->
                     0.18f + 0.22f * kotlin.math.abs(sin(phase + i * 0.3f))
                 AssistantStatus.SLEEP ->
                     0.10f + 0.06f * kotlin.math.abs(sin(phase + i * 0.25f))
@@ -299,6 +302,12 @@ fun AudioWaveVisualizer(
             val brush = when (status) {
                 AssistantStatus.SLEEP -> Brush.verticalGradient(
                     listOf(SleepIndigo.copy(alpha = 0.7f), NeonPurple.copy(alpha = 0.4f))
+                )
+                AssistantStatus.ERROR -> Brush.verticalGradient(
+                    listOf(Color(0xFFFB7185), NeonPink)
+                )
+                AssistantStatus.GENERATING_VOICE -> Brush.verticalGradient(
+                    listOf(NeonCyan, NeonPink)
                 )
                 AssistantStatus.LISTENING -> Brush.verticalGradient(
                     listOf(NeonCyan, NeonPurple)

@@ -79,6 +79,7 @@ import com.example.ui.components.TohidScreenTopBar
 import com.example.ui.model.ConnectionStatus
 import com.example.ui.model.TohidUiState
 import com.example.ui.model.TohidUiViewModel
+import com.example.ui.model.VoiceEngineProvider
 import com.example.ui.theme.ElectricViolet
 import com.example.ui.theme.HindSiliguriFontFamily
 import com.example.ui.theme.LocalTohidColors
@@ -89,6 +90,7 @@ import com.example.ui.theme.OnlineEmerald
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.voice.supportedElevenLabsModels
 import java.util.Locale
 
 @Composable
@@ -109,6 +111,7 @@ fun SettingsScreen(
     )
     val voiceProfiles = listOf("Tohid Natural (Male)", "Tohid Deep Studio", "Tohid Crisp")
     var showApiKey by remember { mutableStateOf(false) }
+    var showElevenLabsApiKey by remember { mutableStateOf(false) }
 
     TohidBackdrop {
         Box(
@@ -414,38 +417,684 @@ fun SettingsScreen(
                         }
                     }
 
-                    // 3. Voice Settings (Real Male TTS Voices + Rate + Pitch + Recognition Language)
+                    // 3. VOICE ENGINE (ElevenLabs Primary + Android Text-to-Speech)
                     item {
                         SettingsSectionCard(
                             icon = Icons.Rounded.GraphicEq,
-                            title = "Voice Settings (Male TTS & Speech)",
+                            title = "VOICE ENGINE",
                             accent = NeonPink
                         ) {
                             Text(
-                                text = "Voice Character",
+                                text = "Voice Engine Provider",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = TextSecondary
                             )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Active Engine: ${uiState.activeVoiceEngineLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = NeonCyan
+                            )
                             Spacer(modifier = Modifier.height(8.dp))
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                voiceProfiles.forEach { profile ->
-                                    val selected = uiState.selectedVoiceProfile == profile
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                VoiceEngineProvider.entries.forEach { provider ->
+                                    val selected = uiState.voiceEngineProvider == provider
+                                    val tag = if (provider == VoiceEngineProvider.ELEVENLABS) {
+                                        "voice_provider_elevenlabs"
+                                    } else {
+                                        "voice_provider_android_tts"
+                                    }
                                     Surface(
-                                        onClick = { viewModel.selectVoiceProfile(profile) },
+                                        onClick = { viewModel.selectVoiceEngineProvider(provider) },
                                         shape = RoundedCornerShape(14.dp),
-                                        color = if (selected) NeonPurple.copy(alpha = 0.24f) else extended.glassDark,
+                                        color = if (selected) NeonPurple.copy(alpha = 0.26f) else extended.glassDark,
                                         border = BorderStroke(
                                             1.dp,
                                             if (selected) extended.neonBorderBrush else extended.subtleBorderBrush
                                         ),
-                                        modifier = Modifier.fillMaxWidth()
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag(tag)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 11.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center
+                                        ) {
+                                            Text(
+                                                text = provider.displayName,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = TextPrimary,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            SettingsToggleRow(
+                                title = "Automatic Speech",
+                                subtitle = "Automatically speak every Chat & Voice answer aloud",
+                                checked = uiState.autoSpeakResponses,
+                                onCheckedChange = viewModel::setAutoSpeakResponses,
+                                testTag = "settings_auto_speak_switch"
+                            )
+                            SettingsToggleRow(
+                                title = "Continuous Two-Way Conversation",
+                                subtitle = "Automatically listen again after TOHID finishes speaking",
+                                checked = uiState.continuousConversationEnabled,
+                                onCheckedChange = viewModel::setContinuousConversationEnabled,
+                                testTag = "settings_continuous_voice_switch"
+                            )
+
+                            Spacer(modifier = Modifier.height(8.dp))
+                            SettingsSliderRow(
+                                label = "Speaking Speed",
+                                valueLabel = String.format(Locale.US, "%.2fx", uiState.voiceSpeed),
+                                value = uiState.voiceSpeed,
+                                valueRange = 0.7f..1.25f,
+                                onValueChange = viewModel::updateVoiceSpeed
+                            )
+
+                            if (uiState.voiceEngineProvider == VoiceEngineProvider.ELEVENLABS) {
+                                Spacer(modifier = Modifier.height(10.dp))
+
+                                OutlinedTextField(
+                                    value = uiState.elevenLabsApiKeyInput,
+                                    onValueChange = viewModel::updateElevenLabsApiKeyInput,
+                                    label = {
+                                        Text(
+                                            text = "ElevenLabs API Key",
+                                            fontFamily = HindSiliguriFontFamily
+                                        )
+                                    },
+                                    placeholder = {
+                                        Text(
+                                            text = "sk_...",
+                                            color = TextMuted
+                                        )
+                                    },
+                                    singleLine = true,
+                                    visualTransformation = if (showElevenLabsApiKey) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    trailingIcon = {
+                                        IconButton(
+                                            onClick = { showElevenLabsApiKey = !showElevenLabsApiKey },
+                                            modifier = Modifier.testTag("settings_elevenlabs_toggle_key")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (showElevenLabsApiKey) {
+                                                    Icons.Rounded.VisibilityOff
+                                                } else {
+                                                    Icons.Rounded.Visibility
+                                                },
+                                                contentDescription = if (showElevenLabsApiKey) {
+                                                    "Hide ElevenLabs API Key"
+                                                } else {
+                                                    "Show ElevenLabs API Key"
+                                                },
+                                                tint = TextSecondary
+                                            )
+                                        }
+                                    },
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = NeonPink,
+                                        unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                                        focusedTextColor = TextPrimary,
+                                        unfocusedTextColor = TextPrimary,
+                                        focusedLabelColor = NeonPink,
+                                        unfocusedLabelColor = TextSecondary,
+                                        cursorColor = NeonPink
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_elevenlabs_api_key_input")
+                                )
+
+                                Spacer(modifier = Modifier.height(10.dp))
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = viewModel::saveElevenLabsApiKey,
+                                        colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("settings_elevenlabs_save_key_button")
                                     ) {
                                         Text(
-                                            text = profile,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = TextPrimary,
-                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                            text = if (uiState.hasSavedElevenLabsKey) "আপডেট" else "সেভ কী",
+                                            fontFamily = HindSiliguriFontFamily,
+                                            color = Color.White
                                         )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = viewModel::testElevenLabsConnection,
+                                        enabled = uiState.elevenLabsConnectionStatus !is ConnectionStatus.Testing,
+                                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.7f)),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("settings_elevenlabs_test_button")
+                                    ) {
+                                        if (uiState.elevenLabsConnectionStatus is ConnectionStatus.Testing) {
+                                            CircularProgressIndicator(
+                                                color = NeonCyan,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        } else {
+                                            Text(
+                                                text = "Test Connection",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = NeonCyan
+                                            )
+                                        }
+                                    }
+
+                                    if (uiState.hasSavedElevenLabsKey || uiState.elevenLabsApiKeyInput.isNotEmpty()) {
+                                        IconButton(
+                                            onClick = viewModel::clearElevenLabsApiKey,
+                                            modifier = Modifier.testTag("settings_elevenlabs_clear_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DeleteOutline,
+                                                contentDescription = "Clear ElevenLabs API Key",
+                                                tint = Color(0xFFFB7185)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(10.dp))
+
+                                val (elStatusText, elStatusColor) = when (val status = uiState.elevenLabsConnectionStatus) {
+                                    is ConnectionStatus.NotConfigured ->
+                                        "অবস্থা: ElevenLabs API Key সেট করা নেই" to TextMuted
+                                    is ConnectionStatus.Saved ->
+                                        "অবস্থা: ElevenLabs API Key সংরক্ষিত আছে (${uiState.maskedElevenLabsKey})" to NeonCyan
+                                    is ConnectionStatus.Testing ->
+                                        "অবস্থা: ElevenLabs সার্ভারের সাথে সংযোগ পরীক্ষা হচ্ছে..." to NeonPurple
+                                    is ConnectionStatus.Connected ->
+                                        "অবস্থা: ${status.message}" to OnlineEmerald
+                                    is ConnectionStatus.Error ->
+                                        "ত্রুটি: ${status.message}" to Color(0xFFFB7185)
+                                }
+
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = elStatusColor.copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, elStatusColor.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_elevenlabs_status")
+                                ) {
+                                    Text(
+                                        text = elStatusText,
+                                        fontFamily = HindSiliguriFontFamily,
+                                        fontSize = 12.5.sp,
+                                        color = elStatusColor,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(8.dp))
+
+                                Text(
+                                    text = "নিরাপত্তা তথ্য: ElevenLabs কী ডিভাইসে এনক্রিপ্টেড অবস্থায় থাকে। প্রোডাকশন রিলিজ APK-এ কখনো স্থায়ী প্রাইভেট কী রাখবেন না—সুরক্ষিত ব্যাকএন্ড প্রক্সি (Backend Proxy) ব্যবহার করুন।",
+                                    fontFamily = HindSiliguriFontFamily,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.5.sp,
+                                    color = TextMuted
+                                )
+
+                                Spacer(modifier = Modifier.height(14.dp))
+
+                                Text(
+                                    text = "ElevenLabs Model",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = TextSecondary
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    supportedElevenLabsModels.forEach { model ->
+                                        val selected = uiState.elevenLabsModelId == model.id
+                                        Surface(
+                                            onClick = { viewModel.selectElevenLabsModel(model.id) },
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = if (selected) NeonPurple.copy(alpha = 0.24f) else extended.glassDark,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (selected) extended.neonBorderBrush else extended.subtleBorderBrush
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("elevenlabs_model_${model.id}")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = model.displayName,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = TextPrimary
+                                                    )
+                                                    Text(
+                                                        text = model.description,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = TextMuted
+                                                    )
+                                                }
+                                                if (selected) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.CheckCircle,
+                                                        contentDescription = "Selected ElevenLabs model",
+                                                        tint = OnlineEmerald,
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(14.dp))
+
+                                OutlinedTextField(
+                                    value = uiState.elevenLabsVoiceId,
+                                    onValueChange = viewModel::updateElevenLabsVoiceId,
+                                    label = { Text("ElevenLabs Voice ID") },
+                                    placeholder = { Text("JBFqnCBsd6RMkjVDRZzb", color = TextMuted) },
+                                    singleLine = true,
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = NeonPink,
+                                        unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                                        focusedTextColor = TextPrimary,
+                                        unfocusedTextColor = TextPrimary,
+                                        focusedLabelColor = NeonPink,
+                                        unfocusedLabelColor = TextSecondary,
+                                        cursorColor = NeonPink
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_elevenlabs_voice_id_input")
+                                )
+
+                                Spacer(modifier = Modifier.height(8.dp))
+
+                                OutlinedButton(
+                                    onClick = { viewModel.selectElevenLabsVoice(uiState.elevenLabsVoiceId) },
+                                    border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.7f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_elevenlabs_apply_voice_id_button")
+                                ) {
+                                    Text(
+                                        text = "Save Voice ID",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = NeonCyan
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(12.dp))
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "Select Male Voice",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = TextSecondary
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.RecordVoiceOver,
+                                        contentDescription = "Select ElevenLabs Male Voice",
+                                        tint = NeonPink,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    uiState.availableElevenLabsVoices.take(8).forEach { voice ->
+                                        val selected = uiState.elevenLabsVoiceId == voice.id
+                                        Surface(
+                                            onClick = { viewModel.selectElevenLabsVoice(voice.id) },
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (selected) NeonPurple.copy(alpha = 0.24f) else extended.glassDark,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (selected) extended.neonBorderBrush else extended.subtleBorderBrush
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("elevenlabs_voice_${voice.id}")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = voice.displayName,
+                                                        fontFamily = HindSiliguriFontFamily,
+                                                        fontSize = 13.sp,
+                                                        color = TextPrimary
+                                                    )
+                                                    Text(
+                                                        text = "ID: ${voice.id} • ${voice.localeTag}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = TextMuted
+                                                    )
+                                                }
+                                                if (selected) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.CheckCircle,
+                                                        contentDescription = "Selected voice",
+                                                        tint = OnlineEmerald,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(12.dp))
+
+                                SettingsSliderRow(
+                                    label = "Voice Stability",
+                                    valueLabel = String.format(Locale.US, "%.2f", uiState.elevenLabsStability),
+                                    value = uiState.elevenLabsStability,
+                                    valueRange = 0.0f..1.0f,
+                                    onValueChange = viewModel::updateElevenLabsStability
+                                )
+                                SettingsSliderRow(
+                                    label = "Similarity Boost",
+                                    valueLabel = String.format(Locale.US, "%.2f", uiState.elevenLabsSimilarityBoost),
+                                    value = uiState.elevenLabsSimilarityBoost,
+                                    valueRange = 0.0f..1.0f,
+                                    onValueChange = viewModel::updateElevenLabsSimilarityBoost
+                                )
+                            } else {
+                                Spacer(modifier = Modifier.height(10.dp))
+
+                                Text(
+                                    text = "Voice Character",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = TextSecondary
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    voiceProfiles.forEach { profile ->
+                                        val selected = uiState.selectedVoiceProfile == profile
+                                        Surface(
+                                            onClick = { viewModel.selectVoiceProfile(profile) },
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = if (selected) NeonPurple.copy(alpha = 0.24f) else extended.glassDark,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (selected) extended.neonBorderBrush else extended.subtleBorderBrush
+                                            ),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = profile,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = TextPrimary,
+                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(10.dp))
+                                SettingsSliderRow(
+                                    label = "Voice Tone Depth (Pitch)",
+                                    valueLabel = String.format(Locale.US, "%.2f", uiState.voicePitch),
+                                    value = uiState.voicePitch,
+                                    valueRange = 0.7f..1.25f,
+                                    onValueChange = viewModel::updateVoicePitch
+                                )
+
+                                Spacer(modifier = Modifier.height(10.dp))
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "Available Male TTS Voices",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = TextSecondary
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Rounded.RecordVoiceOver,
+                                        contentDescription = "Male TTS voices",
+                                        tint = NeonPink,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+
+                                if (!uiState.bengaliMaleVoiceWarning.isNullOrBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = Color(0xFFFBBF24).copy(alpha = 0.14f),
+                                        border = BorderStroke(1.dp, Color(0xFFFBBF24).copy(alpha = 0.5f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 8.dp)
+                                            .testTag("settings_bengali_male_voice_warning")
+                                    ) {
+                                        Column(modifier = Modifier.padding(12.dp)) {
+                                            Text(
+                                                text = uiState.bengaliMaleVoiceWarning,
+                                                fontFamily = HindSiliguriFontFamily,
+                                                fontSize = 12.sp,
+                                                color = Color(0xFFFDE68A)
+                                            )
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val intent = Intent("com.android.settings.TTS_SETTINGS")
+                                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    runCatching { context.startActivity(intent) }
+                                                },
+                                                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.7f)),
+                                                modifier = Modifier.testTag("settings_open_system_tts")
+                                            ) {
+                                                Text(
+                                                    text = "TTS ইঞ্জিন / পুরুষ ভয়েস সেট করুন",
+                                                    fontFamily = HindSiliguriFontFamily,
+                                                    fontSize = 12.sp,
+                                                    color = NeonCyan
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (uiState.availableMaleVoices.isEmpty()) {
+                                    Text(
+                                        text = if (uiState.isTtsInitialized) {
+                                            "ডিভাইসে কোনো পুরুষ/সমর্থিত TTS ভয়েস তালিকাভুক্ত হয়নি।"
+                                        } else {
+                                            "TTS ভয়েস তালিকা লোড হচ্ছে..."
+                                        },
+                                        fontFamily = HindSiliguriFontFamily,
+                                        fontSize = 12.5.sp,
+                                        color = TextMuted
+                                    )
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        uiState.availableMaleVoices.take(8).forEach { voice ->
+                                            val selected = uiState.selectedTtsVoiceName == voice.id
+                                            Surface(
+                                                onClick = { viewModel.selectMaleTtsVoice(voice.id) },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = if (selected) NeonPurple.copy(alpha = 0.24f) else extended.glassDark,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (selected) extended.neonBorderBrush else extended.subtleBorderBrush
+                                                ),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("settings_male_voice_${voice.id}")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = voice.displayName,
+                                                            fontFamily = HindSiliguriFontFamily,
+                                                            fontSize = 13.sp,
+                                                            color = TextPrimary
+                                                        )
+                                                        Text(
+                                                            text = if (voice.isNetworkVoice) "Network TTS" else "Offline TTS",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = TextMuted
+                                                        )
+                                                    }
+                                                    if (selected) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.CheckCircle,
+                                                            contentDescription = "Selected male voice",
+                                                            tint = OnlineEmerald,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(12.dp))
+
+                                var extUrlInput by remember(uiState.externalTtsEndpointUrl) {
+                                    mutableStateOf(uiState.externalTtsEndpointUrl)
+                                }
+                                var extKeyInput by remember(uiState.externalTtsApiKey) {
+                                    mutableStateOf(uiState.externalTtsApiKey)
+                                }
+                                var extVoiceInput by remember(uiState.externalTtsVoiceId) {
+                                    mutableStateOf(uiState.externalTtsVoiceId)
+                                }
+
+                                Text(
+                                    text = "Custom HTTP TTS Fallback (Optional)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = TextSecondary
+                                )
+                                SettingsToggleRow(
+                                    title = "Use Custom OpenAI-Compatible TTS",
+                                    subtitle = "/v1/audio/speech endpoint when offline TTS lacks Bengali male voice",
+                                    checked = uiState.externalTtsEnabled,
+                                    onCheckedChange = { enabled ->
+                                        viewModel.saveExternalTtsConfig(
+                                            enabled = enabled,
+                                            endpointUrl = extUrlInput,
+                                            apiKey = extKeyInput,
+                                            voiceId = extVoiceInput
+                                        )
+                                    },
+                                    testTag = "settings_external_tts_switch"
+                                )
+
+                                if (uiState.externalTtsEnabled) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedTextField(
+                                        value = extUrlInput,
+                                        onValueChange = { extUrlInput = it },
+                                        label = { Text("TTS Endpoint URL") },
+                                        placeholder = { Text("https://api.openai.com/v1/audio/speech") },
+                                        singleLine = true,
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = NeonPink,
+                                            unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                                            focusedTextColor = TextPrimary,
+                                            unfocusedTextColor = TextPrimary
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("settings_external_tts_url")
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedTextField(
+                                        value = extKeyInput,
+                                        onValueChange = { extKeyInput = it },
+                                        label = { Text("External TTS API Key (Optional)") },
+                                        singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = NeonPink,
+                                            unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                                            focusedTextColor = TextPrimary,
+                                            unfocusedTextColor = TextPrimary
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("settings_external_tts_key")
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    OutlinedTextField(
+                                        value = extVoiceInput,
+                                        onValueChange = { extVoiceInput = it },
+                                        label = { Text("Male Voice ID (e.g. onyx, ash, echo)") },
+                                        singleLine = true,
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = NeonPink,
+                                            unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                                            focusedTextColor = TextPrimary,
+                                            unfocusedTextColor = TextPrimary
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("settings_external_tts_voice")
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Button(
+                                        onClick = {
+                                            viewModel.saveExternalTtsConfig(
+                                                enabled = true,
+                                                endpointUrl = extUrlInput,
+                                                apiKey = extKeyInput,
+                                                voiceId = extVoiceInput
+                                            )
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("settings_save_external_tts_button")
+                                    ) {
+                                        Text("External TTS সেভ করুন", fontFamily = HindSiliguriFontFamily, color = Color.White)
                                     }
                                 }
                             }
@@ -487,157 +1136,7 @@ fun SettingsScreen(
                                 }
                             }
 
-                            Spacer(modifier = Modifier.height(14.dp))
-
-                            SettingsSliderRow(
-                                label = "Speaking Speed",
-                                valueLabel = String.format(Locale.US, "%.1fx", uiState.voiceSpeed),
-                                value = uiState.voiceSpeed,
-                                valueRange = 0.7f..1.5f,
-                                onValueChange = viewModel::updateVoiceSpeed
-                            )
-                            SettingsSliderRow(
-                                label = "Voice Tone Depth (Pitch)",
-                                valueLabel = String.format(Locale.US, "%.2f", uiState.voicePitch),
-                                value = uiState.voicePitch,
-                                valueRange = 0.7f..1.25f,
-                                onValueChange = viewModel::updateVoicePitch
-                            )
-
-                            Spacer(modifier = Modifier.height(10.dp))
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "Available Male TTS Voices",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = TextSecondary
-                                )
-                                Icon(
-                                    imageVector = Icons.Rounded.RecordVoiceOver,
-                                    contentDescription = "Male TTS voices",
-                                    tint = NeonPink,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
                             Spacer(modifier = Modifier.height(8.dp))
-
-                            if (!uiState.bengaliMaleVoiceWarning.isNullOrBlank()) {
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = Color(0xFFFBBF24).copy(alpha = 0.14f),
-                                    border = BorderStroke(1.dp, Color(0xFFFBBF24).copy(alpha = 0.5f)),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(bottom = 8.dp)
-                                        .testTag("settings_bengali_male_voice_warning")
-                                ) {
-                                    Column(modifier = Modifier.padding(12.dp)) {
-                                        Text(
-                                            text = uiState.bengaliMaleVoiceWarning,
-                                            fontFamily = HindSiliguriFontFamily,
-                                            fontSize = 12.sp,
-                                            color = Color(0xFFFDE68A)
-                                        )
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                        OutlinedButton(
-                                            onClick = {
-                                                val intent = Intent("com.android.settings.TTS_SETTINGS")
-                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                runCatching { context.startActivity(intent) }
-                                            },
-                                            border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.7f)),
-                                            modifier = Modifier.testTag("settings_open_system_tts")
-                                        ) {
-                                            Text(
-                                                text = "TTS ইঞ্জিন / পুরুষ ভয়েস সেট করুন",
-                                                fontFamily = HindSiliguriFontFamily,
-                                                fontSize = 12.sp,
-                                                color = NeonCyan
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (uiState.availableMaleVoices.isEmpty()) {
-                                Text(
-                                    text = if (uiState.isTtsInitialized) {
-                                        "ডিভাইসে কোনো পুরুষ/সমর্থিত TTS ভয়েস তালিকাভুক্ত হয়নি।"
-                                    } else {
-                                        "TTS ভয়েস তালিকা লোড হচ্ছে..."
-                                    },
-                                    fontFamily = HindSiliguriFontFamily,
-                                    fontSize = 12.5.sp,
-                                    color = TextMuted
-                                )
-                            } else {
-                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    uiState.availableMaleVoices.take(8).forEach { voice ->
-                                        val selected = uiState.selectedTtsVoiceName == voice.id
-                                        Surface(
-                                            onClick = { viewModel.selectMaleTtsVoice(voice.id) },
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = if (selected) NeonPurple.copy(alpha = 0.24f) else extended.glassDark,
-                                            border = BorderStroke(
-                                                1.dp,
-                                                if (selected) extended.neonBorderBrush else extended.subtleBorderBrush
-                                            ),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("settings_male_voice_${voice.id}")
-                                        ) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(
-                                                        text = voice.displayName,
-                                                        fontFamily = HindSiliguriFontFamily,
-                                                        fontSize = 13.sp,
-                                                        color = TextPrimary
-                                                    )
-                                                    Text(
-                                                        text = if (voice.isNetworkVoice) "Network TTS" else "Offline TTS",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = TextMuted
-                                                    )
-                                                }
-                                                if (selected) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.CheckCircle,
-                                                        contentDescription = "Selected male voice",
-                                                        tint = OnlineEmerald,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(8.dp))
-                            SettingsToggleRow(
-                                title = "Auto-Speak Gemini Replies",
-                                subtitle = "Automatically speak every Chat & Voice answer aloud",
-                                checked = uiState.autoSpeakResponses,
-                                onCheckedChange = viewModel::setAutoSpeakResponses,
-                                testTag = "settings_auto_speak_switch"
-                            )
-                            SettingsToggleRow(
-                                title = "Continuous Two-Way Conversation",
-                                subtitle = "Automatically listen again after TOHID finishes speaking",
-                                checked = uiState.continuousConversationEnabled,
-                                onCheckedChange = viewModel::setContinuousConversationEnabled,
-                                testTag = "settings_continuous_voice_switch"
-                            )
                             SettingsToggleRow(
                                 title = "Hey TOHID Wake Word",
                                 subtitle = "Hands-free voice trigger preference",
@@ -678,114 +1177,6 @@ fun SettingsScreen(
                                         fontSize = 12.5.sp,
                                         color = NeonCyan
                                     )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(14.dp))
-
-                            var extUrlInput by remember(uiState.externalTtsEndpointUrl) {
-                                mutableStateOf(uiState.externalTtsEndpointUrl)
-                            }
-                            var extKeyInput by remember(uiState.externalTtsApiKey) {
-                                mutableStateOf(uiState.externalTtsApiKey)
-                            }
-                            var extVoiceInput by remember(uiState.externalTtsVoiceId) {
-                                mutableStateOf(uiState.externalTtsVoiceId)
-                            }
-
-                            Text(
-                                text = "External Male TTS Provider (Optional Fallback)",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = TextSecondary
-                            )
-                            Text(
-                                text = "Active Engine: ${uiState.activeVoiceEngineLabel}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = NeonCyan
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            SettingsToggleRow(
-                                title = "Use External Male TTS HTTP Engine",
-                                subtitle = "OpenAI-compatible /v1/audio/speech endpoint if device lacks Bengali male voice",
-                                checked = uiState.externalTtsEnabled,
-                                onCheckedChange = { enabled ->
-                                    viewModel.saveExternalTtsConfig(
-                                        enabled = enabled,
-                                        endpointUrl = extUrlInput,
-                                        apiKey = extKeyInput,
-                                        voiceId = extVoiceInput
-                                    )
-                                },
-                                testTag = "settings_external_tts_switch"
-                            )
-
-                            if (uiState.externalTtsEnabled) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                OutlinedTextField(
-                                    value = extUrlInput,
-                                    onValueChange = { extUrlInput = it },
-                                    label = { Text("TTS Endpoint URL") },
-                                    placeholder = { Text("https://api.openai.com/v1/audio/speech") },
-                                    singleLine = true,
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = NeonPink,
-                                        unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
-                                        focusedTextColor = TextPrimary,
-                                        unfocusedTextColor = TextPrimary
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("settings_external_tts_url")
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                OutlinedTextField(
-                                    value = extKeyInput,
-                                    onValueChange = { extKeyInput = it },
-                                    label = { Text("External TTS API Key (Optional)") },
-                                    singleLine = true,
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = NeonPink,
-                                        unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
-                                        focusedTextColor = TextPrimary,
-                                        unfocusedTextColor = TextPrimary
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("settings_external_tts_key")
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                OutlinedTextField(
-                                    value = extVoiceInput,
-                                    onValueChange = { extVoiceInput = it },
-                                    label = { Text("Male Voice ID (e.g. onyx, ash, echo)") },
-                                    singleLine = true,
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = NeonPink,
-                                        unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
-                                        focusedTextColor = TextPrimary,
-                                        unfocusedTextColor = TextPrimary
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("settings_external_tts_voice")
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Button(
-                                    onClick = {
-                                        viewModel.saveExternalTtsConfig(
-                                            enabled = true,
-                                            endpointUrl = extUrlInput,
-                                            apiKey = extKeyInput,
-                                            voiceId = extVoiceInput
-                                        )
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("settings_save_external_tts_button")
-                                ) {
-                                    Text("External TTS সেভ করুন", fontFamily = HindSiliguriFontFamily, color = Color.White)
                                 }
                             }
                         }

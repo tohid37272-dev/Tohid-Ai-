@@ -27,9 +27,30 @@ enum class AssistantStatus(
     IDLE("Ready", "শুরু করুন"),
     LISTENING("Listening", "শুনছি..."),
     PROCESSING("Thinking", "চিন্তা করছি..."),
+    GENERATING_VOICE("Generating Voice", "ভয়েস তৈরি হচ্ছে..."),
     SPEAKING("Speaking", "কথা বলছি..."),
-    SLEEP("Sleeping", "বিশ্রাম মোড")
+    SLEEP("Sleeping", "বিশ্রাম মোড"),
+    ERROR("Error", "ত্রুটি হয়েছে")
 }
+
+enum class VoiceEngineProvider(
+    val id: String,
+    val displayName: String
+) {
+    ELEVENLABS("elevenlabs", "ElevenLabs"),
+    ANDROID_TTS("android_tts", "Android Text-to-Speech");
+
+    companion object {
+        fun fromId(id: String?): VoiceEngineProvider =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: ELEVENLABS
+    }
+}
+
+data class ElevenLabsModelOption(
+    val id: String,
+    val displayName: String,
+    val description: String
+)
 
 enum class MicPermissionState {
     UNKNOWN,

@@ -213,10 +213,17 @@ fun ChatScreen(
                         )
                     }
                     item {
-                        if (uiState.assistantStatus == AssistantStatus.SPEAKING || uiState.isVoicePaused) {
+                        if (uiState.assistantStatus == AssistantStatus.SPEAKING ||
+                            uiState.assistantStatus == AssistantStatus.GENERATING_VOICE ||
+                            uiState.isVoicePaused
+                        ) {
                             ChatActionPill(
                                 icon = Icons.Rounded.StopCircle,
-                                label = "কথা থামান",
+                                label = if (uiState.assistantStatus == AssistantStatus.GENERATING_VOICE) {
+                                    "ভয়েস বাতিল"
+                                } else {
+                                    "কথা থামান"
+                                },
                                 accent = NeonPink,
                                 testTag = "chat_stop_speaking_button",
                                 onClick = onStopSpeaking
@@ -288,8 +295,9 @@ fun ChatScreen(
                     }
                 }
 
-                // Optional inline error banner (e.g. empty message or stream notice)
-                if (!uiState.chatErrorMessage.isNullOrBlank()) {
+                // Optional inline error banner (chat or voice engine notice)
+                val inlineError = uiState.chatErrorMessage ?: uiState.voiceErrorMessage
+                if (!inlineError.isNullOrBlank()) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = Color(0xFF3B1228).copy(alpha = 0.92f),
@@ -306,23 +314,24 @@ fun ChatScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = uiState.chatErrorMessage,
+                                text = inlineError,
                                 fontFamily = HindSiliguriFontFamily,
                                 fontSize = 12.5.sp,
                                 color = TextPrimary,
                                 modifier = Modifier.weight(1f)
                             )
-                            if (!uiState.hasSavedApiKey) {
-                                TextButton(onClick = onOpenSettings) {
-                                    Text(
-                                        text = "Settings",
-                                        color = NeonPink,
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
-                                }
+                            TextButton(onClick = onOpenSettings) {
+                                Text(
+                                    text = "Settings",
+                                    color = NeonPink,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
                             }
                             IconButton(
-                                onClick = onDismissError,
+                                onClick = {
+                                    onDismissError()
+                                    onStopSpeaking()
+                                },
                                 modifier = Modifier.size(32.dp)
                             ) {
                                 Icon(

@@ -12,9 +12,12 @@ import com.example.data.repository.ChatStreamProgress
 import com.example.data.repository.SettingsRepository
 import com.example.data.repository.TohidAppContainer
 import com.example.data.repository.TohidChatRepository
+import com.example.voice.ElevenLabsConfig
+import com.example.voice.ElevenLabsException
 import com.example.voice.ExternalTtsConfig
 import com.example.voice.VoiceRecognizer
 import com.example.voice.VoiceSynthesizer
+import com.example.voice.presetElevenLabsMaleVoices
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -63,7 +66,17 @@ data class TohidUiState(
     val showMicRationaleDialog: Boolean = false,
     val autoSpeakResponses: Boolean = true,
     val continuousConversationEnabled: Boolean = true,
-    val activeVoiceEngineLabel: String = "Android Male TTS",
+    val voiceEngineProvider: VoiceEngineProvider = VoiceEngineProvider.ELEVENLABS,
+    val elevenLabsApiKeyInput: String = "",
+    val hasSavedElevenLabsKey: Boolean = false,
+    val maskedElevenLabsKey: String = "",
+    val elevenLabsConnectionStatus: ConnectionStatus = ConnectionStatus.NotConfigured,
+    val elevenLabsVoiceId: String = ElevenLabsConfig.DEFAULT_ELEVENLABS_VOICE_ID,
+    val elevenLabsModelId: String = ElevenLabsConfig.DEFAULT_ELEVENLABS_MODEL_ID,
+    val elevenLabsStability: Float = 0.50f,
+    val elevenLabsSimilarityBoost: Float = 0.75f,
+    val availableElevenLabsVoices: List<MaleVoiceOption> = presetElevenLabsMaleVoices,
+    val activeVoiceEngineLabel: String = "ElevenLabs",
     val externalTtsEnabled: Boolean = false,
     val externalTtsEndpointUrl: String = "",
     val externalTtsApiKey: String = "",
@@ -253,6 +266,68 @@ class TohidUiViewModel(
         }
 
         viewModelScope.launch {
+            settingsRepository.voiceEngineProviderFlow.collect { providerId ->
+                val provider = VoiceEngineProvider.fromId(providerId)
+                _uiState.update { it.copy(voiceEngineProvider = provider) }
+                pushElevenLabsConfigToSynthesizer()
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.elevenLabsApiKeyFlow.collect { savedKey ->
+                _uiState.update { state ->
+                    val hasKey = savedKey.isNotBlank()
+                    val nextStatus = when {
+                        state.elevenLabsConnectionStatus is ConnectionStatus.Connected ||
+                            state.elevenLabsConnectionStatus is ConnectionStatus.Testing ->
+                            state.elevenLabsConnectionStatus
+                        hasKey -> ConnectionStatus.Saved
+                        else -> ConnectionStatus.NotConfigured
+                    }
+                    state.copy(
+                        hasSavedElevenLabsKey = hasKey,
+                        maskedElevenLabsKey = if (hasKey) maskApiKey(savedKey) else "",
+                        elevenLabsApiKeyInput = if (state.elevenLabsApiKeyInput.isEmpty() && hasKey) {
+                            savedKey
+                        } else {
+                            state.elevenLabsApiKeyInput
+                        },
+                        elevenLabsConnectionStatus = nextStatus
+                    )
+                }
+                pushElevenLabsConfigToSynthesizer()
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.elevenLabsVoiceIdFlow.collect { voiceId ->
+                _uiState.update { it.copy(elevenLabsVoiceId = voiceId) }
+                pushElevenLabsConfigToSynthesizer()
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.elevenLabsModelIdFlow.collect { modelId ->
+                _uiState.update { it.copy(elevenLabsModelId = modelId) }
+                pushElevenLabsConfigToSynthesizer()
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.elevenLabsStabilityFlow.collect { stability ->
+                _uiState.update { it.copy(elevenLabsStability = stability) }
+                pushElevenLabsConfigToSynthesizer()
+            }
+        }
+
+        viewModelScope.launch {
+            settingsRepository.elevenLabsSimilarityBoostFlow.collect { similarity ->
+                _uiState.update { it.copy(elevenLabsSimilarityBoost = similarity) }
+                pushElevenLabsConfigToSynthesizer()
+            }
+        }
+
+        viewModelScope.launch {
             settingsRepository.externalTtsEnabledFlow.collect { enabled ->
                 _uiState.update { it.copy(externalTtsEnabled = enabled) }
                 pushExternalTtsConfigToSynthesizer()
@@ -335,8 +410,16 @@ class TohidUiViewModel(
                 _uiState.update { state ->
                     val nextStatus = when {
                         ttsState.isSpeaking -> AssistantStatus.SPEAKING
-                        state.assistantStatus == AssistantStatus.SPEAKING &&
+                        ttsState.isGeneratingVoice -> AssistantStatus.GENERATING_VOICE
+                        ttsState.isFatalError &&
+                            !ttsState.errorMessage.isNullOrBlank() &&
+                            state.assistantStatus != AssistantStatus.LISTENING &&
+                            state.assistantStatus != AssistantStatus.PROCESSING &&
+                            state.assistantStatus != AssistantStatus.SLEEP -> AssistantStatus.ERROR
+                        (state.assistantStatus == AssistantStatus.SPEAKING ||
+                            state.assistantStatus == AssistantStatus.GENERATING_VOICE) &&
                             !ttsState.isSpeaking &&
+                            !ttsState.isGeneratingVoice &&
                             !ttsState.isPaused &&
                             !isVoiceRequestInProgress -> AssistantStatus.IDLE
                         else -> state.assistantStatus
@@ -354,6 +437,21 @@ class TohidUiViewModel(
                 }
             }
         }
+    }
+
+    private fun pushElevenLabsConfigToSynthesizer() {
+        val state = _uiState.value
+        val activeKey = state.elevenLabsApiKeyInput.trim().ifEmpty { "" }
+        voiceSynthesizer.configureElevenLabs(
+            ElevenLabsConfig(
+                provider = state.voiceEngineProvider,
+                apiKey = activeKey,
+                voiceId = state.elevenLabsVoiceId,
+                modelId = state.elevenLabsModelId,
+                stability = state.elevenLabsStability,
+                similarityBoost = state.elevenLabsSimilarityBoost
+            )
+        )
     }
 
     private fun pushExternalTtsConfigToSynthesizer() {
@@ -475,7 +573,16 @@ class TohidUiViewModel(
     }
 
     fun clearVoiceError() {
-        _uiState.update { it.copy(voiceErrorMessage = null) }
+        _uiState.update { state ->
+            state.copy(
+                voiceErrorMessage = null,
+                assistantStatus = if (state.assistantStatus == AssistantStatus.ERROR) {
+                    AssistantStatus.IDLE
+                } else {
+                    state.assistantStatus
+                }
+            )
+        }
     }
 
     fun onVoiceMicTriggered(
@@ -507,8 +614,10 @@ class TohidUiViewModel(
             currentStatus == AssistantStatus.LISTENING -> {
                 stopListeningOnly()
             }
-            currentStatus == AssistantStatus.SPEAKING || _uiState.value.isVoicePaused -> {
-                // Allow interrupting TOHID mid-sentence to speak a new prompt
+            currentStatus == AssistantStatus.SPEAKING ||
+                currentStatus == AssistantStatus.GENERATING_VOICE ||
+                _uiState.value.isVoicePaused -> {
+                // Allow interrupting TOHID mid-generation or mid-sentence to speak a new prompt
                 voiceSynthesizer.stop()
                 startVoiceListeningInternal()
             }
@@ -684,10 +793,12 @@ class TohidUiViewModel(
         val stateSnap = _uiState.value
         if (stateSnap.assistantStatus == AssistantStatus.SLEEP) return
 
+        pushElevenLabsConfigToSynthesizer()
         _uiState.update {
             it.copy(
-                assistantStatus = AssistantStatus.SPEAKING,
-                voiceResponsePreview = clean
+                assistantStatus = AssistantStatus.GENERATING_VOICE,
+                voiceResponsePreview = clean,
+                voiceErrorMessage = null
             )
         }
         voiceSynthesizer.speak(
@@ -697,7 +808,9 @@ class TohidUiViewModel(
             pitch = stateSnap.voicePitch,
             onCompleted = {
                 _uiState.update { current ->
-                    if (current.assistantStatus == AssistantStatus.SPEAKING) {
+                    if (current.assistantStatus == AssistantStatus.SPEAKING ||
+                        current.assistantStatus == AssistantStatus.GENERATING_VOICE
+                    ) {
                         current.copy(assistantStatus = AssistantStatus.IDLE)
                     } else {
                         current
@@ -708,7 +821,9 @@ class TohidUiViewModel(
                     latest.continuousConversationEnabled &&
                     latest.micPermissionState == MicPermissionState.GRANTED &&
                     !isUserInitiatedStopOrSleep &&
-                    latest.assistantStatus != AssistantStatus.SLEEP
+                    latest.assistantStatus != AssistantStatus.SLEEP &&
+                    latest.assistantStatus != AssistantStatus.ERROR &&
+                    !voiceSynthesizer.state.value.isFatalError
                 ) {
                     continuousListenJob?.cancel()
                     continuousListenJob = viewModelScope.launch {
@@ -807,12 +922,16 @@ class TohidUiViewModel(
         isUserInitiatedStopOrSleep = true
         continuousListenJob?.cancel()
         voiceRecognizer.cancel()
-        if (_uiState.value.assistantStatus == AssistantStatus.SPEAKING) {
-            voiceSynthesizer.pause()
+        when (_uiState.value.assistantStatus) {
+            AssistantStatus.SPEAKING -> voiceSynthesizer.pause()
+            AssistantStatus.GENERATING_VOICE -> voiceSynthesizer.stop()
+            else -> Unit
         }
         _uiState.update { state ->
             val nextStatus = when (state.assistantStatus) {
-                AssistantStatus.LISTENING, AssistantStatus.SPEAKING -> AssistantStatus.IDLE
+                AssistantStatus.LISTENING,
+                AssistantStatus.SPEAKING,
+                AssistantStatus.GENERATING_VOICE -> AssistantStatus.IDLE
                 else -> state.assistantStatus
             }
             state.copy(assistantStatus = nextStatus, voiceRmsLevel = 0f)
@@ -866,7 +985,17 @@ class TohidUiViewModel(
     }
 
     fun dismissChatError() {
-        _uiState.update { it.copy(chatErrorMessage = null) }
+        _uiState.update { state ->
+            state.copy(
+                chatErrorMessage = null,
+                voiceErrorMessage = null,
+                assistantStatus = if (state.assistantStatus == AssistantStatus.ERROR) {
+                    AssistantStatus.IDLE
+                } else {
+                    state.assistantStatus
+                }
+            )
+        }
     }
 
     fun sendMessage() {
@@ -1269,7 +1398,10 @@ class TohidUiViewModel(
 
     fun setAutoSpeakResponses(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.saveAutoSpeakResponses(enabled) }
-        if (!enabled && _uiState.value.assistantStatus == AssistantStatus.SPEAKING) {
+        if (!enabled &&
+            (_uiState.value.assistantStatus == AssistantStatus.SPEAKING ||
+                _uiState.value.assistantStatus == AssistantStatus.GENERATING_VOICE)
+        ) {
             voiceSynthesizer.stop()
         }
         _uiState.update { it.copy(autoSpeakResponses = enabled) }
@@ -1281,6 +1413,154 @@ class TohidUiViewModel(
             continuousListenJob?.cancel()
         }
         _uiState.update { it.copy(continuousConversationEnabled = enabled) }
+    }
+
+    fun selectVoiceEngineProvider(provider: VoiceEngineProvider) {
+        viewModelScope.launch {
+            settingsRepository.saveVoiceEngineProvider(provider.id)
+        }
+        _uiState.update {
+            it.copy(
+                voiceEngineProvider = provider,
+                voiceErrorMessage = null,
+                assistantStatus = if (it.assistantStatus == AssistantStatus.ERROR) {
+                    AssistantStatus.IDLE
+                } else {
+                    it.assistantStatus
+                }
+            )
+        }
+        pushElevenLabsConfigToSynthesizer()
+    }
+
+    fun updateElevenLabsApiKeyInput(value: String) {
+        _uiState.update { it.copy(elevenLabsApiKeyInput = value) }
+    }
+
+    fun saveElevenLabsApiKey() {
+        val clean = _uiState.value.elevenLabsApiKeyInput.trim()
+        if (clean.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    elevenLabsConnectionStatus = ConnectionStatus.Error(
+                        ElevenLabsException.MissingApiKey().userMessageBn
+                    )
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            settingsRepository.saveElevenLabsApiKey(clean)
+            _uiState.update {
+                it.copy(
+                    elevenLabsApiKeyInput = clean,
+                    hasSavedElevenLabsKey = true,
+                    maskedElevenLabsKey = maskApiKey(clean),
+                    elevenLabsConnectionStatus = ConnectionStatus.Saved,
+                    voiceErrorMessage = null
+                )
+            }
+            pushElevenLabsConfigToSynthesizer()
+        }
+    }
+
+    fun clearElevenLabsApiKey() {
+        viewModelScope.launch {
+            settingsRepository.clearElevenLabsApiKey()
+            _uiState.update {
+                it.copy(
+                    elevenLabsApiKeyInput = "",
+                    hasSavedElevenLabsKey = false,
+                    maskedElevenLabsKey = "",
+                    elevenLabsConnectionStatus = ConnectionStatus.NotConfigured
+                )
+            }
+            pushElevenLabsConfigToSynthesizer()
+        }
+    }
+
+    fun testElevenLabsConnection() {
+        viewModelScope.launch {
+            val keyToTest = _uiState.value.elevenLabsApiKeyInput.trim().ifEmpty {
+                settingsRepository.getElevenLabsApiKey().trim()
+            }
+            if (keyToTest.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        elevenLabsConnectionStatus = ConnectionStatus.Error(
+                            ElevenLabsException.MissingApiKey().userMessageBn
+                        )
+                    )
+                }
+                return@launch
+            }
+            _uiState.update { it.copy(elevenLabsConnectionStatus = ConnectionStatus.Testing) }
+            val result = settingsRepository.testElevenLabsConnection(keyToTest)
+            result.fold(
+                onSuccess = { info ->
+                    if (!_uiState.value.hasSavedElevenLabsKey ||
+                        _uiState.value.elevenLabsApiKeyInput.trim() == keyToTest
+                    ) {
+                        settingsRepository.saveElevenLabsApiKey(keyToTest)
+                    }
+                    _uiState.update {
+                        it.copy(
+                            hasSavedElevenLabsKey = true,
+                            maskedElevenLabsKey = maskApiKey(keyToTest),
+                            elevenLabsConnectionStatus = ConnectionStatus.Connected(info.statusMessageBn),
+                            availableElevenLabsVoices = info.fetchedMaleVoices.ifEmpty {
+                                it.availableElevenLabsVoices
+                            },
+                            voiceErrorMessage = null
+                        )
+                    }
+                    pushElevenLabsConfigToSynthesizer()
+                },
+                onFailure = { error ->
+                    val bnMsg = (error as? ElevenLabsException)?.userMessageBn
+                        ?: ElevenLabsException.AudioGenerationFailed(cause = error).userMessageBn
+                    _uiState.update {
+                        it.copy(elevenLabsConnectionStatus = ConnectionStatus.Error(bnMsg))
+                    }
+                }
+            )
+        }
+    }
+
+    fun updateElevenLabsVoiceId(voiceId: String) {
+        _uiState.update { it.copy(elevenLabsVoiceId = voiceId) }
+        pushElevenLabsConfigToSynthesizer()
+    }
+
+    fun selectElevenLabsVoice(voiceId: String) {
+        val clean = voiceId.trim().ifBlank { ElevenLabsConfig.DEFAULT_ELEVENLABS_VOICE_ID }
+        viewModelScope.launch {
+            settingsRepository.saveElevenLabsVoiceId(clean)
+        }
+        _uiState.update { it.copy(elevenLabsVoiceId = clean, voiceErrorMessage = null) }
+        pushElevenLabsConfigToSynthesizer()
+    }
+
+    fun selectElevenLabsModel(modelId: String) {
+        viewModelScope.launch {
+            settingsRepository.saveElevenLabsModelId(modelId)
+        }
+        _uiState.update { it.copy(elevenLabsModelId = modelId, voiceErrorMessage = null) }
+        pushElevenLabsConfigToSynthesizer()
+    }
+
+    fun updateElevenLabsStability(value: Float) {
+        val clamped = value.coerceIn(0f, 1f)
+        viewModelScope.launch { settingsRepository.saveElevenLabsStability(clamped) }
+        _uiState.update { it.copy(elevenLabsStability = clamped) }
+        pushElevenLabsConfigToSynthesizer()
+    }
+
+    fun updateElevenLabsSimilarityBoost(value: Float) {
+        val clamped = value.coerceIn(0f, 1f)
+        viewModelScope.launch { settingsRepository.saveElevenLabsSimilarityBoost(clamped) }
+        _uiState.update { it.copy(elevenLabsSimilarityBoost = clamped) }
+        pushElevenLabsConfigToSynthesizer()
     }
 
     fun saveExternalTtsConfig(

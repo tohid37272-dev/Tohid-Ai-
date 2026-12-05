@@ -11,7 +11,10 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import com.example.data.remote.AndroidNetworkChecker
 import com.example.ui.model.MaleVoiceOption
+import com.example.ui.model.VoiceEngineProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,13 +30,15 @@ import java.util.UUID
 
 data class TtsEngineState(
     val isInitialized: Boolean = false,
+    val isGeneratingVoice: Boolean = false,
     val isSpeaking: Boolean = false,
     val isPaused: Boolean = false,
     val availableMaleVoices: List<MaleVoiceOption> = emptyList(),
     val selectedVoiceName: String = "",
     val bengaliMaleVoiceWarning: String? = null,
     val errorMessage: String? = null,
-    val activeEngineLabel: String = "Android TTS"
+    val isFatalError: Boolean = false,
+    val activeEngineLabel: String = "ElevenLabs"
 )
 
 interface VoiceSynthesizer {
@@ -50,6 +55,7 @@ interface VoiceSynthesizer {
     fun stop()
     fun selectMaleVoice(voiceName: String)
     fun refreshVoices(savedVoiceName: String = "", preferredLanguage: String = "English & বাংলা")
+    fun configureElevenLabs(config: ElevenLabsConfig) = Unit
     fun configureExternalProvider(config: ExternalTtsConfig) = Unit
     fun release()
 }
@@ -64,6 +70,8 @@ private data class PendingSpeechRequest(
 
 class AndroidVoiceSynthesizer(
     context: Context,
+    private val elevenLabsApi: ElevenLabsApi = OkHttpElevenLabsApi(AndroidNetworkChecker(context)),
+    private val clipPlayer: AudioClipPlayer = MediaPlayerAudioClipPlayer(context),
     private val externalPlayer: ExternalVoicePlayer = OkHttpExternalVoicePlayer(context)
 ) : VoiceSynthesizer {
 
@@ -90,6 +98,12 @@ class AndroidVoiceSynthesizer(
     private var savedPreferredVoiceName: String = ""
     private var onPlaybackCompleted: (() -> Unit)? = null
     private var pendingSpeech: PendingSpeechRequest? = null
+
+    private var elevenLabsConfig: ElevenLabsConfig = ElevenLabsConfig()
+    private var elevenLabsJob: Job? = null
+    private var playingViaElevenLabs: Boolean = false
+    private var elevenLabsChunks: List<String> = emptyList()
+    private var elevenLabsChunkIndex: Int = 0
 
     private var externalConfig: ExternalTtsConfig = ExternalTtsConfig()
     private var externalJob: Job? = null
@@ -119,7 +133,7 @@ class AndroidVoiceSynthesizer(
                             it.copy(
                                 isInitialized = true,
                                 errorMessage = null,
-                                activeEngineLabel = "Android Male TTS"
+                                activeEngineLabel = resolveEngineLabel()
                             )
                         }
                         refreshVoices(savedPreferredVoiceName, activePreferredLanguage)
@@ -145,12 +159,16 @@ class AndroidVoiceSynthesizer(
                         _state.update {
                             it.copy(
                                 isInitialized = false,
-                                errorMessage = "ডিভাইসের Text-to-Speech (TTS) ইঞ্জিন চালু করা যায়নি। Settings থেকে Google Speech Services বা External TTS সক্রিয় করুন।"
+                                errorMessage = if (elevenLabsConfig.provider == VoiceEngineProvider.ANDROID_TTS) {
+                                    "ডিভাইসের Text-to-Speech (TTS) ইঞ্জিন চালু করা যায়নি। Settings থেকে Google Speech Services বা ElevenLabs নির্বাচন করুন।"
+                                } else {
+                                    it.errorMessage
+                                }
                             )
                         }
                         pendingSpeech?.let { queued ->
                             pendingSpeech = null
-                            if (externalConfig.isConfigured) {
+                            if (elevenLabsConfig.provider == VoiceEngineProvider.ELEVENLABS || externalConfig.isConfigured) {
                                 speak(
                                     text = queued.text,
                                     preferredLanguage = queued.preferredLanguage,
@@ -175,7 +193,11 @@ class AndroidVoiceSynthesizer(
             _state.update {
                 it.copy(
                     isInitialized = false,
-                    errorMessage = "TTS সেবা এই ডিভাইসে উপলব্ধ নয়।"
+                    errorMessage = if (elevenLabsConfig.provider == VoiceEngineProvider.ANDROID_TTS) {
+                        "TTS সেবা এই ডিভাইসে উপলব্ধ নয়।"
+                    } else {
+                        it.errorMessage
+                    }
                 )
             }
             pendingSpeech?.let { queued ->
@@ -190,7 +212,13 @@ class AndroidVoiceSynthesizer(
             override fun onStart(utteranceId: String?) {
                 if (utteranceId == null || !utteranceId.startsWith(activeSessionId)) return
                 mainHandler.post {
-                    _state.update { it.copy(isSpeaking = true, isPaused = false) }
+                    _state.update {
+                        it.copy(
+                            isGeneratingVoice = false,
+                            isSpeaking = true,
+                            isPaused = false
+                        )
+                    }
                 }
             }
 
@@ -231,23 +259,38 @@ class AndroidVoiceSynthesizer(
     private fun handleUtteranceError(utteranceId: String?) {
         if (utteranceId == null || !utteranceId.startsWith(activeSessionId)) return
         mainHandler.post {
-            finishPlayback(invokeCallback = true)
             _state.update {
-                it.copy(errorMessage = "ভয়েস আউটপুট চালানোর সময় সমস্যা হয়েছে। অনুগ্রহ করে TTS সেটিংস দেখুন।")
+                it.copy(
+                    isGeneratingVoice = false,
+                    isSpeaking = false,
+                    errorMessage = "ভয়েস আউটপুট চালানোর সময় সমস্যা হয়েছে। অনুগ্রহ করে Voice Engine সেটিংস দেখুন।",
+                    isFatalError = true
+                )
             }
+            finishPlayback(invokeCallback = false)
         }
+    }
+
+    override fun configureElevenLabs(config: ElevenLabsConfig) {
+        elevenLabsConfig = config
+        _state.update { it.copy(activeEngineLabel = resolveEngineLabel()) }
     }
 
     override fun configureExternalProvider(config: ExternalTtsConfig) {
         externalConfig = config
-        _state.update { state ->
-            state.copy(
-                activeEngineLabel = if (config.isConfigured) {
-                    "External Male TTS (${config.voiceId})"
-                } else {
-                    "Android Male TTS"
-                }
-            )
+        _state.update { it.copy(activeEngineLabel = resolveEngineLabel()) }
+    }
+
+    private fun resolveEngineLabel(): String {
+        return when {
+            elevenLabsConfig.provider == VoiceEngineProvider.ELEVENLABS -> {
+                val model = supportedElevenLabsModels
+                    .firstOrNull { it.id == elevenLabsConfig.modelId }
+                    ?.displayName ?: elevenLabsConfig.modelId
+                "ElevenLabs ($model)"
+            }
+            externalConfig.isConfigured -> "External Male TTS (${externalConfig.voiceId})"
+            else -> "Android Male TTS"
         }
     }
 
@@ -327,13 +370,12 @@ class AndroidVoiceSynthesizer(
         onCompleted: () -> Unit
     ) {
         val cleanText = SpeechTextFormatter.stripMarkdownForSpeech(text)
-        val chunks = SpeechTextFormatter.splitIntoSpeechChunks(cleanText)
-        if (chunks.isEmpty()) {
+        if (cleanText.isBlank()) {
             onCompleted()
             return
         }
 
-        // Stop any in-progress speech before starting the new utterance
+        // Stop any in-progress generation or playback before starting the new utterance
         stopInternal(clearPending = true)
 
         activePreferredLanguage = preferredLanguage
@@ -341,11 +383,162 @@ class AndroidVoiceSynthesizer(
         activePitch = pitch.coerceIn(0.65f, 1.25f)
 
         val mutedWarning = checkMediaVolumeMutedWarning()
-        val textHasBengali = SpeechTextFormatter.containsBengali(cleanText)
 
-        // Use external male TTS if explicitly configured and enabled
+        if (elevenLabsConfig.provider == VoiceEngineProvider.ELEVENLABS) {
+            speakViaElevenLabs(cleanText, mutedWarning, onCompleted)
+            return
+        }
+
         if (externalConfig.isConfigured) {
             speakViaExternalProvider(cleanText, mutedWarning, onCompleted)
+            return
+        }
+
+        speakViaAndroidTts(cleanText, text, preferredLanguage, speechRate, pitch, mutedWarning, onCompleted)
+    }
+
+    private fun speakViaElevenLabs(
+        cleanText: String,
+        mutedWarning: String?,
+        onCompleted: () -> Unit
+    ) {
+        val chunks = SpeechTextFormatter.splitIntoSpeechChunks(cleanText, maxChunkLength = 750)
+        if (chunks.isEmpty()) {
+            onCompleted()
+            return
+        }
+
+        val sessionId = "el_${UUID.randomUUID()}"
+        activeSessionId = sessionId
+        playingViaElevenLabs = true
+        elevenLabsChunks = chunks
+        elevenLabsChunkIndex = 0
+        onPlaybackCompleted = onCompleted
+
+        _state.update {
+            it.copy(
+                isGeneratingVoice = true,
+                isSpeaking = false,
+                isPaused = false,
+                errorMessage = mutedWarning,
+                isFatalError = false,
+                activeEngineLabel = resolveEngineLabel()
+            )
+        }
+
+        elevenLabsJob = scope.launch {
+            playNextElevenLabsChunk(sessionId, mutedWarning)
+        }
+    }
+
+    private fun playNextElevenLabsChunk(sessionId: String, mutedWarning: String?) {
+        if (!playingViaElevenLabs || activeSessionId != sessionId) return
+        if (elevenLabsChunkIndex >= elevenLabsChunks.size) {
+            finishPlayback(invokeCallback = true)
+            return
+        }
+
+        val chunkText = elevenLabsChunks[elevenLabsChunkIndex]
+        _state.update {
+            it.copy(
+                isGeneratingVoice = true,
+                isSpeaking = false,
+                errorMessage = mutedWarning,
+                isFatalError = false
+            )
+        }
+
+        elevenLabsJob = scope.launch {
+            val result = try {
+                elevenLabsApi.synthesizeSpeech(
+                    config = elevenLabsConfig,
+                    text = chunkText,
+                    speechSpeed = activeSpeechRate
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+
+            if (!playingViaElevenLabs || activeSessionId != sessionId) return@launch
+
+            result.fold(
+                onSuccess = { mp3Bytes ->
+                    requestAudioFocus()
+                    clipPlayer.playMp3Bytes(
+                        bytes = mp3Bytes,
+                        onPlaybackStarted = {
+                            mainHandler.post {
+                                if (!playingViaElevenLabs || activeSessionId != sessionId) return@post
+                                _state.update {
+                                    it.copy(
+                                        isGeneratingVoice = false,
+                                        isSpeaking = true,
+                                        isPaused = false,
+                                        errorMessage = mutedWarning,
+                                        isFatalError = false
+                                    )
+                                }
+                            }
+                        },
+                        onCompleted = {
+                            mainHandler.post {
+                                if (!playingViaElevenLabs || activeSessionId != sessionId) return@post
+                                if (_state.value.isPaused) return@post
+                                elevenLabsChunkIndex += 1
+                                if (elevenLabsChunkIndex < elevenLabsChunks.size) {
+                                    playNextElevenLabsChunk(sessionId, mutedWarning)
+                                } else {
+                                    finishPlayback(invokeCallback = true)
+                                }
+                            }
+                        },
+                        onError = { playErr ->
+                            mainHandler.post {
+                                if (activeSessionId != sessionId) return@post
+                                _state.update {
+                                    it.copy(
+                                        isGeneratingVoice = false,
+                                        isSpeaking = false,
+                                        isPaused = false,
+                                        errorMessage = playErr,
+                                        isFatalError = true
+                                    )
+                                }
+                                finishPlayback(invokeCallback = false)
+                            }
+                        }
+                    )
+                },
+                onFailure = { error ->
+                    val bnMsg = (error as? ElevenLabsException)?.userMessageBn
+                        ?: ElevenLabsException.AudioGenerationFailed(cause = error).userMessageBn
+                    _state.update {
+                        it.copy(
+                            isGeneratingVoice = false,
+                            isSpeaking = false,
+                            isPaused = false,
+                            errorMessage = bnMsg,
+                            isFatalError = true
+                        )
+                    }
+                    finishPlayback(invokeCallback = false)
+                }
+            )
+        }
+    }
+
+    private fun speakViaAndroidTts(
+        cleanText: String,
+        rawText: String,
+        preferredLanguage: String,
+        speechRate: Float,
+        pitch: Float,
+        mutedWarning: String?,
+        onCompleted: () -> Unit
+    ) {
+        val chunks = SpeechTextFormatter.splitIntoSpeechChunks(cleanText)
+        if (chunks.isEmpty()) {
+            onCompleted()
             return
         }
 
@@ -353,7 +546,7 @@ class AndroidVoiceSynthesizer(
         if (engine == null || !_state.value.isInitialized) {
             if (isInitializing) {
                 pendingSpeech = PendingSpeechRequest(
-                    text = text,
+                    text = rawText,
                     preferredLanguage = preferredLanguage,
                     speechRate = speechRate,
                     pitch = pitch,
@@ -361,9 +554,8 @@ class AndroidVoiceSynthesizer(
                 )
                 return
             }
-            // Retry initialization once and queue this utterance
             pendingSpeech = PendingSpeechRequest(
-                text = text,
+                text = rawText,
                 preferredLanguage = preferredLanguage,
                 speechRate = speechRate,
                 pitch = pitch,
@@ -390,6 +582,7 @@ class AndroidVoiceSynthesizer(
                 isNetworkRequired = voice.isNetworkConnectionRequired
             )
         }
+        val textHasBengali = SpeechTextFormatter.containsBengali(cleanText)
         val selection = MaleVoiceSelector.selectVoices(
             allVoices = descriptors,
             needsBengali = textHasBengali,
@@ -442,21 +635,21 @@ class AndroidVoiceSynthesizer(
                 } else {
                     _state.update {
                         it.copy(
+                            isGeneratingVoice = false,
                             isSpeaking = false,
                             isPaused = false,
                             bengaliMaleVoiceWarning = selection.bengaliMaleVoiceWarning,
+                            isFatalError = true,
                             errorMessage = if (textHasBengali) {
-                                "ডিভাইসে বাংলা ভয়েস ডাটা ইনস্টল করা নেই। Settings → TTS ইঞ্জিনে বাংলা ভয়েস ডাউনলোড করুন অথবা External Male TTS সেট করুন।"
+                                "ডিভাইসে বাংলা ভয়েস ডাটা ইনস্টল করা নেই। Settings → VOICE ENGINE থেকে ElevenLabs ব্যবহার করুন অথবা সিস্টেম TTS-এ বাংলা ডাউনলোড করুন।"
                             } else {
                                 "ডিভাইসে English TTS ভয়েস ডাটা পাওয়া যায়নি।"
                             }
                         )
                     }
-                    onCompleted()
                     return
                 }
             } else {
-                // Using language locale fallback without a tagged male voice: apply slightly deeper male pitch
                 fallbackMalePitch = (activePitch * 0.86f).coerceIn(0.68f, 0.90f)
             }
         }
@@ -466,15 +659,18 @@ class AndroidVoiceSynthesizer(
         activeSessionId = "tohid_tts_${UUID.randomUUID()}"
         onPlaybackCompleted = onCompleted
         playingViaExternal = false
+        playingViaElevenLabs = false
 
         _state.update {
             it.copy(
                 availableMaleVoices = selection.availableMaleVoices,
                 selectedVoiceName = chosenForUtterance?.id ?: it.selectedVoiceName,
                 bengaliMaleVoiceWarning = selection.bengaliMaleVoiceWarning,
-                isSpeaking = true,
+                isGeneratingVoice = true,
+                isSpeaking = false,
                 isPaused = false,
                 errorMessage = mutedWarning,
+                isFatalError = false,
                 activeEngineLabel = "Android Male TTS"
             )
         }
@@ -495,9 +691,11 @@ class AndroidVoiceSynthesizer(
         onPlaybackCompleted = onCompleted
         _state.update {
             it.copy(
-                isSpeaking = true,
+                isGeneratingVoice = true,
+                isSpeaking = false,
                 isPaused = false,
                 errorMessage = mutedWarning,
+                isFatalError = false,
                 activeEngineLabel = "External Male TTS (${externalConfig.voiceId})"
             )
         }
@@ -508,7 +706,7 @@ class AndroidVoiceSynthesizer(
                 text = cleanText,
                 speechRate = activeSpeechRate,
                 onStart = {
-                    _state.update { it.copy(isSpeaking = true, isPaused = false) }
+                    _state.update { it.copy(isGeneratingVoice = false, isSpeaking = true, isPaused = false) }
                 },
                 onCompleted = {
                     playingViaExternal = false
@@ -516,13 +714,20 @@ class AndroidVoiceSynthesizer(
                 },
                 onError = { errMsg ->
                     playingViaExternal = false
-                    _state.update { it.copy(errorMessage = errMsg) }
-                    finishPlayback(invokeCallback = true)
+                    _state.update {
+                        it.copy(
+                            isGeneratingVoice = false,
+                            isSpeaking = false,
+                            errorMessage = errMsg,
+                            isFatalError = true
+                        )
+                    }
+                    finishPlayback(invokeCallback = false)
                 }
             )
             if (!started) {
                 playingViaExternal = false
-                finishPlayback(invokeCallback = true)
+                finishPlayback(invokeCallback = false)
             }
         }
     }
@@ -564,10 +769,16 @@ class AndroidVoiceSynthesizer(
 
     override fun pause() {
         if (!_state.value.isSpeaking) return
+        if (playingViaElevenLabs) {
+            clipPlayer.pause()
+            abandonAudioFocus()
+            _state.update { it.copy(isGeneratingVoice = false, isSpeaking = false, isPaused = true) }
+            return
+        }
         if (playingViaExternal) {
             externalPlayer.pause()
             abandonAudioFocus()
-            _state.update { it.copy(isSpeaking = false, isPaused = true) }
+            _state.update { it.copy(isGeneratingVoice = false, isSpeaking = false, isPaused = true) }
             return
         }
         if (activeChunks.isEmpty()) return
@@ -577,15 +788,22 @@ class AndroidVoiceSynthesizer(
         } catch (_: Throwable) {
         }
         abandonAudioFocus()
-        _state.update { it.copy(isSpeaking = false, isPaused = true) }
+        _state.update { it.copy(isGeneratingVoice = false, isSpeaking = false, isPaused = true) }
     }
 
     override fun resume() {
         if (!_state.value.isPaused) return
+        if (playingViaElevenLabs) {
+            if (clipPlayer.resume()) {
+                requestAudioFocus()
+                _state.update { it.copy(isGeneratingVoice = false, isSpeaking = true, isPaused = false) }
+            }
+            return
+        }
         if (playingViaExternal) {
             if (externalPlayer.resume()) {
                 requestAudioFocus()
-                _state.update { it.copy(isSpeaking = true, isPaused = false) }
+                _state.update { it.copy(isGeneratingVoice = false, isSpeaking = true, isPaused = false) }
             }
             return
         }
@@ -596,7 +814,7 @@ class AndroidVoiceSynthesizer(
         engine.setAudioAttributes(mediaSpeechAttributes)
         engine.setSpeechRate(activeSpeechRate)
         engine.setPitch(activePitch)
-        _state.update { it.copy(isSpeaking = true, isPaused = false) }
+        _state.update { it.copy(isGeneratingVoice = false, isSpeaking = true, isPaused = false) }
         speakCurrentChunk()
     }
 
@@ -611,10 +829,19 @@ class AndroidVoiceSynthesizer(
         activeSessionId = "stopped_${UUID.randomUUID()}"
         activeChunks = emptyList()
         currentChunkIndex = 0
+        elevenLabsChunks = emptyList()
+        elevenLabsChunkIndex = 0
         onPlaybackCompleted = null
+        elevenLabsJob?.cancel()
+        elevenLabsJob = null
+        playingViaElevenLabs = false
         externalJob?.cancel()
         externalJob = null
         playingViaExternal = false
+        try {
+            clipPlayer.stop()
+        } catch (_: Throwable) {
+        }
         try {
             externalPlayer.stop()
         } catch (_: Throwable) {
@@ -624,17 +851,33 @@ class AndroidVoiceSynthesizer(
         } catch (_: Throwable) {
         }
         abandonAudioFocus()
-        _state.update { it.copy(isSpeaking = false, isPaused = false) }
+        _state.update {
+            it.copy(
+                isGeneratingVoice = false,
+                isSpeaking = false,
+                isPaused = false,
+                isFatalError = false
+            )
+        }
     }
 
     private fun finishPlayback(invokeCallback: Boolean) {
         val callback = onPlaybackCompleted
         activeChunks = emptyList()
         currentChunkIndex = 0
+        elevenLabsChunks = emptyList()
+        elevenLabsChunkIndex = 0
         onPlaybackCompleted = null
+        playingViaElevenLabs = false
         playingViaExternal = false
         abandonAudioFocus()
-        _state.update { it.copy(isSpeaking = false, isPaused = false) }
+        _state.update {
+            it.copy(
+                isGeneratingVoice = false,
+                isSpeaking = false,
+                isPaused = false
+            )
+        }
         if (invokeCallback) {
             callback?.invoke()
         }
@@ -672,6 +915,7 @@ class AndroidVoiceSynthesizer(
     override fun release() {
         stopInternal(clearPending = true)
         scope.cancel()
+        clipPlayer.release()
         externalPlayer.release()
         try {
             tts?.shutdown()

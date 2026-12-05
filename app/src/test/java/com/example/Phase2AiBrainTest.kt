@@ -99,6 +99,12 @@ class Phase2AiBrainTest {
         private val voiceRecLangState = MutableStateFlow("auto")
         private val autoSpeakState = MutableStateFlow(true)
         private val continuousConvState = MutableStateFlow(true)
+        private val voiceProviderState = MutableStateFlow("elevenlabs")
+        private val elevenLabsKeyState = MutableStateFlow("")
+        private val elevenLabsVoiceIdState = MutableStateFlow("JBFqnCBsd6RMkjVDRZzb")
+        private val elevenLabsModelIdState = MutableStateFlow("eleven_multilingual_v2")
+        private val elevenLabsStabilityState = MutableStateFlow(0.50f)
+        private val elevenLabsSimilarityState = MutableStateFlow(0.75f)
         private val externalTtsEnabledState = MutableStateFlow(false)
         private val externalTtsEndpointState = MutableStateFlow("")
         private val externalTtsApiKeyState = MutableStateFlow("")
@@ -118,6 +124,12 @@ class Phase2AiBrainTest {
         override val voiceRecognitionLanguageFlow: Flow<String> = voiceRecLangState
         override val autoSpeakResponsesFlow: Flow<Boolean> = autoSpeakState
         override val continuousConversationFlow: Flow<Boolean> = continuousConvState
+        override val voiceEngineProviderFlow: Flow<String> = voiceProviderState
+        override val elevenLabsApiKeyFlow: Flow<String> = elevenLabsKeyState
+        override val elevenLabsVoiceIdFlow: Flow<String> = elevenLabsVoiceIdState
+        override val elevenLabsModelIdFlow: Flow<String> = elevenLabsModelIdState
+        override val elevenLabsStabilityFlow: Flow<Float> = elevenLabsStabilityState
+        override val elevenLabsSimilarityBoostFlow: Flow<Float> = elevenLabsSimilarityState
         override val externalTtsEnabledFlow: Flow<Boolean> = externalTtsEnabledState
         override val externalTtsEndpointFlow: Flow<String> = externalTtsEndpointState
         override val externalTtsApiKeyFlow: Flow<String> = externalTtsApiKeyState
@@ -183,6 +195,36 @@ class Phase2AiBrainTest {
 
         override suspend fun saveContinuousConversation(enabled: Boolean) {
             continuousConvState.value = enabled
+        }
+
+        override suspend fun saveVoiceEngineProvider(providerId: String) {
+            voiceProviderState.value = providerId
+        }
+
+        override suspend fun saveElevenLabsApiKey(rawKey: String) {
+            elevenLabsKeyState.value = rawKey.trim()
+        }
+
+        override suspend fun getElevenLabsApiKey(): String = elevenLabsKeyState.value
+
+        override suspend fun clearElevenLabsApiKey() {
+            elevenLabsKeyState.value = ""
+        }
+
+        override suspend fun saveElevenLabsVoiceId(voiceId: String) {
+            elevenLabsVoiceIdState.value = voiceId
+        }
+
+        override suspend fun saveElevenLabsModelId(modelId: String) {
+            elevenLabsModelIdState.value = modelId
+        }
+
+        override suspend fun saveElevenLabsStability(stability: Float) {
+            elevenLabsStabilityState.value = stability
+        }
+
+        override suspend fun saveElevenLabsSimilarityBoost(similarityBoost: Float) {
+            elevenLabsSimilarityState.value = similarityBoost
         }
 
         override suspend fun saveExternalTtsConfig(

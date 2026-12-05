@@ -46,6 +46,12 @@ interface CredentialAndPrefsStore {
     val voiceRecognitionLanguageFlow: Flow<String>
     val autoSpeakResponsesFlow: Flow<Boolean>
     val continuousConversationFlow: Flow<Boolean>
+    val voiceEngineProviderFlow: Flow<String>
+    val elevenLabsApiKeyFlow: Flow<String>
+    val elevenLabsVoiceIdFlow: Flow<String>
+    val elevenLabsModelIdFlow: Flow<String>
+    val elevenLabsStabilityFlow: Flow<Float>
+    val elevenLabsSimilarityBoostFlow: Flow<Float>
     val externalTtsEnabledFlow: Flow<Boolean>
     val externalTtsEndpointFlow: Flow<String>
     val externalTtsApiKeyFlow: Flow<String>
@@ -67,6 +73,14 @@ interface CredentialAndPrefsStore {
     suspend fun saveVoiceRecognitionLanguage(languageTag: String)
     suspend fun saveAutoSpeakResponses(enabled: Boolean)
     suspend fun saveContinuousConversation(enabled: Boolean)
+    suspend fun saveVoiceEngineProvider(providerId: String)
+    suspend fun saveElevenLabsApiKey(rawKey: String)
+    suspend fun getElevenLabsApiKey(): String
+    suspend fun clearElevenLabsApiKey()
+    suspend fun saveElevenLabsVoiceId(voiceId: String)
+    suspend fun saveElevenLabsModelId(modelId: String)
+    suspend fun saveElevenLabsStability(stability: Float)
+    suspend fun saveElevenLabsSimilarityBoost(similarityBoost: Float)
     suspend fun saveExternalTtsConfig(
         enabled: Boolean,
         endpointUrl: String,
@@ -103,6 +117,12 @@ class DataStoreCredentialStore(
         val VOICE_RECOGNITION_LANG = stringPreferencesKey("voice_recognition_language")
         val AUTO_SPEAK_RESPONSES = booleanPreferencesKey("auto_speak_responses")
         val CONTINUOUS_CONVERSATION = booleanPreferencesKey("continuous_conversation")
+        val VOICE_ENGINE_PROVIDER = stringPreferencesKey("voice_engine_provider")
+        val ENCRYPTED_ELEVENLABS_KEY = stringPreferencesKey("encrypted_elevenlabs_api_key")
+        val ELEVENLABS_VOICE_ID = stringPreferencesKey("elevenlabs_voice_id")
+        val ELEVENLABS_MODEL_ID = stringPreferencesKey("elevenlabs_model_id")
+        val ELEVENLABS_STABILITY = floatPreferencesKey("elevenlabs_stability")
+        val ELEVENLABS_SIMILARITY_BOOST = floatPreferencesKey("elevenlabs_similarity_boost")
         val EXTERNAL_TTS_ENABLED = booleanPreferencesKey("external_tts_enabled")
         val EXTERNAL_TTS_ENDPOINT = stringPreferencesKey("external_tts_endpoint")
         val EXTERNAL_TTS_API_KEY = stringPreferencesKey("encrypted_external_tts_key")
@@ -169,6 +189,31 @@ class DataStoreCredentialStore(
 
     override val continuousConversationFlow: Flow<Boolean> = safeData.map { prefs ->
         prefs[Keys.CONTINUOUS_CONVERSATION] ?: true
+    }
+
+    override val voiceEngineProviderFlow: Flow<String> = safeData.map { prefs ->
+        prefs[Keys.VOICE_ENGINE_PROVIDER] ?: DEFAULT_VOICE_PROVIDER
+    }
+
+    override val elevenLabsApiKeyFlow: Flow<String> = safeData.map { prefs ->
+        val encoded = prefs[Keys.ENCRYPTED_ELEVENLABS_KEY].orEmpty()
+        if (encoded.isEmpty()) "" else decryptValue(encoded)
+    }
+
+    override val elevenLabsVoiceIdFlow: Flow<String> = safeData.map { prefs ->
+        prefs[Keys.ELEVENLABS_VOICE_ID] ?: DEFAULT_ELEVENLABS_VOICE_ID
+    }
+
+    override val elevenLabsModelIdFlow: Flow<String> = safeData.map { prefs ->
+        prefs[Keys.ELEVENLABS_MODEL_ID] ?: DEFAULT_ELEVENLABS_MODEL_ID
+    }
+
+    override val elevenLabsStabilityFlow: Flow<Float> = safeData.map { prefs ->
+        prefs[Keys.ELEVENLABS_STABILITY] ?: 0.50f
+    }
+
+    override val elevenLabsSimilarityBoostFlow: Flow<Float> = safeData.map { prefs ->
+        prefs[Keys.ELEVENLABS_SIMILARITY_BOOST] ?: 0.75f
     }
 
     override val externalTtsEnabledFlow: Flow<Boolean> = safeData.map { prefs ->
@@ -293,6 +338,59 @@ class DataStoreCredentialStore(
         }
     }
 
+    override suspend fun saveVoiceEngineProvider(providerId: String) {
+        dataStore.edit { prefs ->
+            prefs[Keys.VOICE_ENGINE_PROVIDER] = providerId
+        }
+    }
+
+    override suspend fun saveElevenLabsApiKey(rawKey: String) = withContext(Dispatchers.IO) {
+        val trimmed = rawKey.trim()
+        dataStore.edit { prefs ->
+            if (trimmed.isEmpty()) {
+                prefs.remove(Keys.ENCRYPTED_ELEVENLABS_KEY)
+            } else {
+                prefs[Keys.ENCRYPTED_ELEVENLABS_KEY] = encryptValue(trimmed)
+            }
+        }
+        Unit
+    }
+
+    override suspend fun getElevenLabsApiKey(): String = withContext(Dispatchers.IO) {
+        elevenLabsApiKeyFlow.first()
+    }
+
+    override suspend fun clearElevenLabsApiKey() = withContext(Dispatchers.IO) {
+        dataStore.edit { prefs ->
+            prefs.remove(Keys.ENCRYPTED_ELEVENLABS_KEY)
+        }
+        Unit
+    }
+
+    override suspend fun saveElevenLabsVoiceId(voiceId: String) {
+        dataStore.edit { prefs ->
+            prefs[Keys.ELEVENLABS_VOICE_ID] = voiceId.trim().ifBlank { DEFAULT_ELEVENLABS_VOICE_ID }
+        }
+    }
+
+    override suspend fun saveElevenLabsModelId(modelId: String) {
+        dataStore.edit { prefs ->
+            prefs[Keys.ELEVENLABS_MODEL_ID] = modelId.trim().ifBlank { DEFAULT_ELEVENLABS_MODEL_ID }
+        }
+    }
+
+    override suspend fun saveElevenLabsStability(stability: Float) {
+        dataStore.edit { prefs ->
+            prefs[Keys.ELEVENLABS_STABILITY] = stability.coerceIn(0f, 1f)
+        }
+    }
+
+    override suspend fun saveElevenLabsSimilarityBoost(similarityBoost: Float) {
+        dataStore.edit { prefs ->
+            prefs[Keys.ELEVENLABS_SIMILARITY_BOOST] = similarityBoost.coerceIn(0f, 1f)
+        }
+    }
+
     override suspend fun saveExternalTtsConfig(
         enabled: Boolean,
         endpointUrl: String,
@@ -381,6 +479,9 @@ class DataStoreCredentialStore(
 
     companion object {
         const val DEFAULT_MODEL_ID = "gemini-2.5-flash"
+        const val DEFAULT_VOICE_PROVIDER = "elevenlabs"
+        const val DEFAULT_ELEVENLABS_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb"
+        const val DEFAULT_ELEVENLABS_MODEL_ID = "eleven_multilingual_v2"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "tohid_ai_gemini_key_v1"
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"

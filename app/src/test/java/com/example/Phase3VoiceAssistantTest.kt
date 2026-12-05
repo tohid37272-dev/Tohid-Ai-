@@ -22,15 +22,22 @@ import com.example.data.repository.SettingsRepository
 import com.example.data.repository.TohidChatRepository
 import com.example.ui.TohidAiApp
 import com.example.ui.model.AssistantStatus
+import com.example.ui.model.ConnectionStatus
 import com.example.ui.model.MaleVoiceOption
 import com.example.ui.model.MicPermissionState
 import com.example.ui.model.TohidUiViewModel
+import com.example.ui.model.VoiceEngineProvider
 import com.example.ui.theme.TohidAiTheme
 import com.example.voice.AndroidVoiceRecognizer
 import com.example.voice.AndroidVoiceSynthesizer
+import com.example.voice.AudioClipPlayer
+import com.example.voice.ElevenLabsConfig
+import com.example.voice.ElevenLabsException
 import com.example.voice.ExternalTtsConfig
 import com.example.voice.ExternalVoicePlayer
 import com.example.voice.MaleVoiceSelector
+import com.example.voice.MediaPlayerAudioClipPlayer
+import com.example.voice.OkHttpElevenLabsApi
 import com.example.voice.OkHttpExternalVoicePlayer
 import com.example.voice.SpeechRecognizerState
 import com.example.voice.SpeechTextFormatter
@@ -41,7 +48,10 @@ import com.example.voice.VoiceSynthesizer
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -655,7 +665,13 @@ class Phase3VoiceAssistantTest {
             override fun release() = Unit
         }
 
-        val realSynthesizer = AndroidVoiceSynthesizer(context, fakeExternalPlayer)
+        val realSynthesizer = AndroidVoiceSynthesizer(
+            context = context,
+            externalPlayer = fakeExternalPlayer
+        )
+        realSynthesizer.configureElevenLabs(
+            ElevenLabsConfig(provider = VoiceEngineProvider.ANDROID_TTS)
+        )
         realSynthesizer.configureExternalProvider(
             ExternalTtsConfig(
                 enabled = true,
@@ -697,9 +713,411 @@ class Phase3VoiceAssistantTest {
 
         httpPlayer.release()
         realSynthesizer.release()
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 5, 0)
+    }
+
+    @Test
+    fun test14_testA_testC_typedBengaliAndEnglishAutomaticallySpeakViaElevenLabs() {
+        val capturedVoicePaths = mutableListOf<String>()
+        val capturedPayloads = mutableListOf<JSONObject>()
+        val capturedKeys = mutableListOf<String>()
+        val turnCount = AtomicInteger(0)
+
+        httpServer.createContext("/v1beta/models/gemini-2.5-flash:streamGenerateContent") { exchange ->
+            val turn = turnCount.incrementAndGet()
+            val reply = if (turn == 1) {
+                "কৃত্রিম বুদ্ধিমত্তা হলো মানুষের মতো **চিন্তা** করার প্রযুক্তি।"
+            } else {
+                "Coroutines simplify asynchronous programming on Android."
+            }
+            val sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"$reply\"}]}}]}\n\n"
+                .toByteArray(StandardCharsets.UTF_8)
+            exchange.sendResponseHeaders(200, sse.size.toLong())
+            exchange.responseBody.use { it.write(sse) }
+        }
+
+        val fakeMp3 = byteArrayOf(0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x11, 0x22)
+        httpServer.createContext("/v1/text-to-speech/") { exchange ->
+            capturedVoicePaths.add(exchange.requestURI.path)
+            capturedKeys.add(exchange.requestHeaders.getFirst("xi-api-key").orEmpty())
+            capturedPayloads.add(JSONObject(exchange.requestBody.bufferedReader().readText()))
+            exchange.responseHeaders.add("Content-Type", "audio/mpeg")
+            exchange.sendResponseHeaders(200, fakeMp3.size.toLong())
+            exchange.responseBody.use { it.write(fakeMp3) }
+        }
+
+        val clipPlayer = ControllableClipPlayer()
+        val elevenLabsBase = "http://127.0.0.1:${httpServer.address.port}/v1"
+        val networkChecker = object : NetworkChecker {
+            override fun isInternetAvailable(): Boolean = true
+        }
+        val elevenLabsApi = OkHttpElevenLabsApi(networkChecker, elevenLabsBase)
+        val realSynthesizer = AndroidVoiceSynthesizer(
+            context = context,
+            elevenLabsApi = elevenLabsApi,
+            clipPlayer = clipPlayer
+        )
+        val store = TestVoiceCredentialStore(
+            initialKey = "valid-gemini-key",
+            initialElevenLabsKey = "el-test-key-123"
+        )
+        val geminiClient = OkHttpGeminiClient(networkChecker, baseUrl)
+        val chatRepo = TohidChatRepository(database.conversationDao(), store, geminiClient)
+        val settingsRepo = SettingsRepository(store, geminiClient, elevenLabsApi)
+
+        val vm = ViewModelProvider(
+            testViewModelStore,
+            TohidUiViewModel.provideFactory(chatRepo, settingsRepo, FakeVoiceRecognizer(), realSynthesizer)
+        )["el_vm", TohidUiViewModel::class.java]
+        waitUntil { vm.uiState.value.activeConversationId != null && vm.uiState.value.hasSavedElevenLabsKey }
+
+        // TEST A: Typed Bengali message -> Chat reply -> ElevenLabs generates & plays MP3 automatically
+        vm.updateChatInput("বাংলায় এআই কী?")
+        vm.sendMessage()
+
+        // Must enter GENERATING_VOICE first and NOT report SPEAKING until audio actually starts
+        waitUntil { clipPlayer.playedChunks.size == 1 }
+        assertFalse(vm.uiState.value.assistantStatus == AssistantStatus.SPEAKING)
+
+        clipPlayer.triggerPlaybackStarted()
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.SPEAKING }
+
+        assertEquals("/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb", capturedVoicePaths[0])
+        assertEquals("el-test-key-123", capturedKeys[0])
+        // Never translate Bengali into English before sending to ElevenLabs
+        val bnSpokenPayload = capturedPayloads[0].getString("text")
+        assertTrue(bnSpokenPayload.contains("কৃত্রিম বুদ্ধিমত্তা"))
+        assertFalse(bnSpokenPayload.contains("**"))
+        assertEquals("eleven_multilingual_v2", capturedPayloads[0].getString("model_id"))
+        assertTrue(clipPlayer.playedChunks[0].contentEquals(fakeMp3))
+
+        clipPlayer.triggerCompleted()
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.IDLE }
+
+        // TEST C: Typed English message -> Chat reply -> ElevenLabs speaks English directly
+        vm.updateChatInput("Explain coroutines")
+        vm.sendMessage()
+
+        waitUntil { clipPlayer.playedChunks.size == 2 }
+        clipPlayer.triggerPlaybackStarted()
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.SPEAKING }
+        assertTrue(capturedPayloads[1].getString("text").contains("Coroutines simplify asynchronous"))
+
+        clipPlayer.triggerCompleted()
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.IDLE }
+        realSynthesizer.release()
+    }
+
+    @Test
+    fun test15_testB_testD_spokenBengaliViaMicSpeaksAndStopCancelsImmediately() {
+        httpServer.createContext("/v1beta/models/gemini-2.5-flash:streamGenerateContent") { exchange ->
+            val sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"আজকের আবহাওয়া সুন্দর এবং রোদেলা।\"}]}}]}\n\n"
+                .toByteArray(StandardCharsets.UTF_8)
+            exchange.sendResponseHeaders(200, sse.size.toLong())
+            exchange.responseBody.use { it.write(sse) }
+        }
+
+        val fakeMp3 = byteArrayOf(0x49, 0x44, 0x33, 0x03, 0x01, 0x02)
+        httpServer.createContext("/v1/text-to-speech/") { exchange ->
+            exchange.responseHeaders.add("Content-Type", "audio/mpeg")
+            exchange.sendResponseHeaders(200, fakeMp3.size.toLong())
+            exchange.responseBody.use { it.write(fakeMp3) }
+        }
+
+        val recognizer = FakeVoiceRecognizer()
+        val clipPlayer = ControllableClipPlayer()
+        val networkChecker = object : NetworkChecker {
+            override fun isInternetAvailable(): Boolean = true
+        }
+        val elevenLabsApi = OkHttpElevenLabsApi(networkChecker, "http://127.0.0.1:${httpServer.address.port}/v1")
+        val realSynthesizer = AndroidVoiceSynthesizer(context, elevenLabsApi, clipPlayer)
+        val store = TestVoiceCredentialStore(
+            initialKey = "valid-gemini-key",
+            initialElevenLabsKey = "el-mic-key"
+        )
+        val geminiClient = OkHttpGeminiClient(networkChecker, baseUrl)
+        val vm = ViewModelProvider(
+            testViewModelStore,
+            TohidUiViewModel.provideFactory(
+                TohidChatRepository(database.conversationDao(), store, geminiClient),
+                SettingsRepository(store, geminiClient, elevenLabsApi),
+                recognizer,
+                realSynthesizer
+            )
+        )["mic_el_vm", TohidUiViewModel::class.java]
+        waitUntil { vm.uiState.value.activeConversationId != null && vm.uiState.value.hasSavedElevenLabsKey }
+
+        // TEST B: Spoken Bengali through microphone -> recognized -> answered -> spoken aloud -> auto-relistens
+        vm.onVoiceMicTriggered(hasMicPermission = true, shouldShowRationale = false) {}
+        assertEquals(AssistantStatus.LISTENING, vm.uiState.value.assistantStatus)
+        assertEquals(1, recognizer.startCount)
+
+        recognizer.emitFinal("আজকের আবহাওয়া কেমন?")
+        waitUntil { clipPlayer.playedChunks.size == 1 }
+        clipPlayer.triggerPlaybackStarted()
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.SPEAKING }
+
+        clipPlayer.triggerCompleted()
+        waitUntil(timeoutMs = 1800L) {
+            vm.uiState.value.assistantStatus == AssistantStatus.LISTENING && recognizer.startCount == 2
+        }
+
+        // TEST D: Stop button during playback stops audio immediately and cancels auto-relisten
+        recognizer.emitFinal("আরেকটি প্রশ্ন")
+        waitUntil { clipPlayer.playedChunks.size == 2 }
+        clipPlayer.triggerPlaybackStarted()
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.SPEAKING }
+
+        vm.stopAssistant()
+        assertTrue(clipPlayer.stopCount >= 1)
+        assertEquals(AssistantStatus.IDLE, vm.uiState.value.assistantStatus)
+        pumpMainLooper(450)
+        assertEquals(AssistantStatus.IDLE, vm.uiState.value.assistantStatus)
+        assertEquals(2, recognizer.startCount)
+
+        realSynthesizer.release()
+    }
+
+    @Test
+    fun test16_testE_invalidElevenLabsKeyVoiceIdQuotaAndUnsupportedLanguageShowBengaliErrors() {
+        httpServer.createContext("/v1/user") { exchange ->
+            val body = """{"detail":{"status":"invalid_api_key","message":"Invalid API key"}}""".toByteArray()
+            exchange.sendResponseHeaders(401, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        httpServer.createContext("/v1/text-to-speech/invalid_voice") { exchange ->
+            val body = """{"detail":{"status":"voice_not_found","message":"Voice not found"}}""".toByteArray()
+            exchange.sendResponseHeaders(404, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        httpServer.createContext("/v1/text-to-speech/quota_voice") { exchange ->
+            val body = """{"detail":{"status":"quota_exceeded","message":"This request exceeds your quota"}}""".toByteArray()
+            exchange.sendResponseHeaders(401, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        httpServer.createContext("/v1/text-to-speech/bad_key_voice") { exchange ->
+            val body = """{"detail":{"status":"invalid_api_key","message":"Invalid API key"}}""".toByteArray()
+            exchange.sendResponseHeaders(401, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        httpServer.createContext("/v1beta/models/gemini-2.5-flash:streamGenerateContent") { exchange ->
+            val sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"হ্যালো বন্ধু\"}]}}]}\n\n"
+                .toByteArray(StandardCharsets.UTF_8)
+            exchange.sendResponseHeaders(200, sse.size.toLong())
+            exchange.responseBody.use { it.write(sse) }
+        }
+
+        val networkChecker = object : NetworkChecker {
+            override fun isInternetAvailable(): Boolean = true
+        }
+        val elevenLabsApi = OkHttpElevenLabsApi(networkChecker, "http://127.0.0.1:${httpServer.address.port}/v1")
+
+        // Verify direct API error mapping
+        runBlocking {
+            val badKeyConn = elevenLabsApi.testConnection("wrong-el-key")
+            assertTrue(badKeyConn.isFailure)
+            assertTrue(badKeyConn.exceptionOrNull() is ElevenLabsException.InvalidApiKey)
+
+            val invalidVoiceRes = elevenLabsApi.synthesizeSpeech(
+                ElevenLabsConfig(apiKey = "ok", voiceId = "invalid_voice"),
+                "Hello",
+                1.0f
+            )
+            assertTrue(invalidVoiceRes.exceptionOrNull() is ElevenLabsException.InvalidVoiceId)
+
+            val quotaRes = elevenLabsApi.synthesizeSpeech(
+                ElevenLabsConfig(apiKey = "ok", voiceId = "quota_voice"),
+                "Hello",
+                1.0f
+            )
+            assertTrue(quotaRes.exceptionOrNull() is ElevenLabsException.QuotaExceeded)
+
+            val unsupportedLangRes = elevenLabsApi.synthesizeSpeech(
+                ElevenLabsConfig(apiKey = "ok", voiceId = "JBFqnCBsd6RMkjVDRZzb", modelId = "eleven_monolingual_v1"),
+                "আমি বাংলায় কথা বলছি",
+                1.0f
+            )
+            assertTrue(unsupportedLangRes.exceptionOrNull() is ElevenLabsException.UnsupportedLanguage)
+        }
+
+        // TEST E: ViewModel + Test Connection + Chat reply with invalid ElevenLabs key surfaces clear error & never fakes speaking
+        val clipPlayer = ControllableClipPlayer()
+        val realSynthesizer = AndroidVoiceSynthesizer(context, elevenLabsApi, clipPlayer)
+        val store = TestVoiceCredentialStore(
+            initialKey = "valid-gemini-key",
+            initialElevenLabsKey = "bad-el-key",
+            initialVoiceId = "bad_key_voice"
+        )
+        val geminiClient = OkHttpGeminiClient(networkChecker, baseUrl)
+        val vm = ViewModelProvider(
+            testViewModelStore,
+            TohidUiViewModel.provideFactory(
+                TohidChatRepository(database.conversationDao(), store, geminiClient),
+                SettingsRepository(store, geminiClient, elevenLabsApi),
+                FakeVoiceRecognizer(),
+                realSynthesizer
+            )
+        )["err_el_vm", TohidUiViewModel::class.java]
+        waitUntil { vm.uiState.value.activeConversationId != null && vm.uiState.value.hasSavedElevenLabsKey }
+
+        vm.testElevenLabsConnection()
+        waitUntil { vm.uiState.value.elevenLabsConnectionStatus is ConnectionStatus.Error }
+        val connErr = (vm.uiState.value.elevenLabsConnectionStatus as ConnectionStatus.Error).message
+        assertTrue(connErr.contains("ElevenLabs API Key সঠিক নয়"))
+
+        vm.updateChatInput("টেস্ট")
+        vm.sendMessage()
+        waitUntil { vm.uiState.value.assistantStatus == AssistantStatus.ERROR }
+        assertTrue(vm.uiState.value.voiceErrorMessage.orEmpty().contains("ElevenLabs API Key"))
+        assertEquals(0, clipPlayer.playedChunks.size)
+
+        realSynthesizer.release()
+    }
+
+    @Test
+    fun test17_testF_changingVoiceIdAndParametersAppliesToNextResponseAndPersists() {
+        val capturedPaths = mutableListOf<String>()
+        val capturedBodies = mutableListOf<JSONObject>()
+
+        httpServer.createContext("/v1beta/models/gemini-2.5-flash:streamGenerateContent") { exchange ->
+            val sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Voice ID updated successfully.\"}]}}]}\n\n"
+                .toByteArray(StandardCharsets.UTF_8)
+            exchange.sendResponseHeaders(200, sse.size.toLong())
+            exchange.responseBody.use { it.write(sse) }
+        }
+        val fakeMp3 = byteArrayOf(0x49, 0x44, 0x33, 0x03)
+        httpServer.createContext("/v1/text-to-speech/") { exchange ->
+            capturedPaths.add(exchange.requestURI.path)
+            capturedBodies.add(JSONObject(exchange.requestBody.bufferedReader().readText()))
+            exchange.responseHeaders.add("Content-Type", "audio/mpeg")
+            exchange.sendResponseHeaders(200, fakeMp3.size.toLong())
+            exchange.responseBody.use { it.write(fakeMp3) }
+        }
+
+        val networkChecker = object : NetworkChecker {
+            override fun isInternetAvailable(): Boolean = true
+        }
+        val elevenLabsApi = OkHttpElevenLabsApi(networkChecker, "http://127.0.0.1:${httpServer.address.port}/v1")
+        val clipPlayer = ControllableClipPlayer()
+        val realSynthesizer = AndroidVoiceSynthesizer(context, elevenLabsApi, clipPlayer)
+        val store = TestVoiceCredentialStore(
+            initialKey = "valid-gemini-key",
+            initialElevenLabsKey = "el-secret-abc"
+        )
+        val geminiClient = OkHttpGeminiClient(networkChecker, baseUrl)
+        val vm = ViewModelProvider(
+            testViewModelStore,
+            TohidUiViewModel.provideFactory(
+                TohidChatRepository(database.conversationDao(), store, geminiClient),
+                SettingsRepository(store, geminiClient, elevenLabsApi),
+                FakeVoiceRecognizer(),
+                realSynthesizer
+            )
+        )["voice_id_vm", TohidUiViewModel::class.java]
+        waitUntil { vm.uiState.value.activeConversationId != null && vm.uiState.value.hasSavedElevenLabsKey }
+
+        // TEST F: Change Voice ID + model + stability + similarity boost + speed
+        vm.selectElevenLabsVoice("pNInz6obpgDQGcFmaJgB")
+        vm.selectElevenLabsModel("eleven_flash_v2_5")
+        vm.updateElevenLabsStability(0.35f)
+        vm.updateElevenLabsSimilarityBoost(0.88f)
+        vm.updateVoiceSpeed(1.12f)
+        pumpMainLooper(60)
+
+        vm.updateChatInput("Test new male voice")
+        vm.sendMessage()
+
+        waitUntil { capturedPaths.size == 1 && clipPlayer.playedChunks.size == 1 }
+        assertEquals("/v1/text-to-speech/pNInz6obpgDQGcFmaJgB", capturedPaths[0])
+        val payload = capturedBodies[0]
+        assertEquals("eleven_flash_v2_5", payload.getString("model_id"))
+        val vs = payload.getJSONObject("voice_settings")
+        assertEquals(0.35, vs.getDouble("stability"), 0.02)
+        assertEquals(0.88, vs.getDouble("similarity_boost"), 0.02)
+        assertEquals(1.12, vs.getDouble("speed"), 0.02)
+
+        // Verify DataStore persistence for ElevenLabs key and settings
+        runBlocking {
+            val ds = DataStoreCredentialStore(context)
+            ds.saveElevenLabsApiKey("sk_persist_987654")
+            ds.saveElevenLabsVoiceId("TxGEqnHWrfWFTfGW9XjX")
+            ds.saveElevenLabsModelId("eleven_turbo_v2_5")
+            ds.saveVoiceEngineProvider("elevenlabs")
+            assertEquals("sk_persist_987654", ds.getElevenLabsApiKey())
+            assertEquals("TxGEqnHWrfWFTfGW9XjX", ds.elevenLabsVoiceIdFlow.first())
+            assertEquals("eleven_turbo_v2_5", ds.elevenLabsModelIdFlow.first())
+            assertEquals("elevenlabs", ds.voiceEngineProviderFlow.first())
+            ds.clearElevenLabsApiKey()
+            assertEquals("", ds.getElevenLabsApiKey())
+        }
+
+        realSynthesizer.release()
+    }
+
+    @Test
+    fun test18_mediaPlayerAudioClipPlayerHandlesCleanupAndErrorsSafely() {
+        val player = MediaPlayerAudioClipPlayer(context)
+        val errors = mutableListOf<String>()
+        player.playMp3Bytes(
+            bytes = byteArrayOf(0x49, 0x44, 0x33, 0x03),
+            onPlaybackStarted = {},
+            onCompleted = {},
+            onError = { errors.add(it) }
+        )
+        player.pause()
+        player.stop()
+        player.release()
+        // Temp files should be cleaned up on stop/release
+        val remainingTemp = context.cacheDir.listFiles()?.filter { it.name.startsWith("tohid_el_") }.orEmpty()
+        assertTrue(remainingTemp.isEmpty())
     }
 
     // ---- Test Fakes ----
+
+    private class ControllableClipPlayer : AudioClipPlayer {
+        val playedChunks = mutableListOf<ByteArray>()
+        var stopCount = 0
+        var pauseCount = 0
+        var resumeCount = 0
+        private var startedCb: (() -> Unit)? = null
+        private var completedCb: (() -> Unit)? = null
+
+        override fun playMp3Bytes(
+            bytes: ByteArray,
+            onPlaybackStarted: () -> Unit,
+            onCompleted: () -> Unit,
+            onError: (String) -> Unit
+        ) {
+            playedChunks.add(bytes)
+            startedCb = onPlaybackStarted
+            completedCb = onCompleted
+        }
+
+        fun triggerPlaybackStarted() {
+            startedCb?.invoke()
+        }
+
+        fun triggerCompleted() {
+            completedCb?.invoke()
+        }
+
+        override fun pause() {
+            pauseCount += 1
+        }
+
+        override fun resume(): Boolean {
+            resumeCount += 1
+            return true
+        }
+
+        override fun stop() {
+            stopCount += 1
+            startedCb = null
+            completedCb = null
+        }
+
+        override fun release() = stop()
+    }
 
     private class FakeVoiceRecognizer(
         private val onStarted: (String) -> Unit = {}
@@ -825,7 +1243,9 @@ class Phase3VoiceAssistantTest {
 
     private class TestVoiceCredentialStore(
         initialKey: String = "valid-voice-key",
-        initialModel: String = DataStoreCredentialStore.DEFAULT_MODEL_ID
+        initialModel: String = DataStoreCredentialStore.DEFAULT_MODEL_ID,
+        initialElevenLabsKey: String = "",
+        initialVoiceId: String = ElevenLabsConfig.DEFAULT_ELEVENLABS_VOICE_ID
     ) : CredentialAndPrefsStore {
         private val keyState = MutableStateFlow(initialKey)
         private val modelState = MutableStateFlow(initialModel)
@@ -841,6 +1261,12 @@ class Phase3VoiceAssistantTest {
         private val voiceRecLangState = MutableStateFlow("auto")
         private val autoSpeakState = MutableStateFlow(true)
         private val continuousConvState = MutableStateFlow(true)
+        private val voiceProviderState = MutableStateFlow("elevenlabs")
+        private val elevenLabsKeyState = MutableStateFlow(initialElevenLabsKey)
+        private val elevenLabsVoiceIdState = MutableStateFlow(initialVoiceId)
+        private val elevenLabsModelIdState = MutableStateFlow(ElevenLabsConfig.DEFAULT_ELEVENLABS_MODEL_ID)
+        private val elevenLabsStabilityState = MutableStateFlow(0.50f)
+        private val elevenLabsSimilarityState = MutableStateFlow(0.75f)
         private val externalTtsEnabledState = MutableStateFlow(false)
         private val externalTtsEndpointState = MutableStateFlow("")
         private val externalTtsApiKeyState = MutableStateFlow("")
@@ -860,6 +1286,12 @@ class Phase3VoiceAssistantTest {
         override val voiceRecognitionLanguageFlow: Flow<String> = voiceRecLangState
         override val autoSpeakResponsesFlow: Flow<Boolean> = autoSpeakState
         override val continuousConversationFlow: Flow<Boolean> = continuousConvState
+        override val voiceEngineProviderFlow: Flow<String> = voiceProviderState
+        override val elevenLabsApiKeyFlow: Flow<String> = elevenLabsKeyState
+        override val elevenLabsVoiceIdFlow: Flow<String> = elevenLabsVoiceIdState
+        override val elevenLabsModelIdFlow: Flow<String> = elevenLabsModelIdState
+        override val elevenLabsStabilityFlow: Flow<Float> = elevenLabsStabilityState
+        override val elevenLabsSimilarityBoostFlow: Flow<Float> = elevenLabsSimilarityState
         override val externalTtsEnabledFlow: Flow<Boolean> = externalTtsEnabledState
         override val externalTtsEndpointFlow: Flow<String> = externalTtsEndpointState
         override val externalTtsApiKeyFlow: Flow<String> = externalTtsApiKeyState
@@ -925,6 +1357,36 @@ class Phase3VoiceAssistantTest {
 
         override suspend fun saveContinuousConversation(enabled: Boolean) {
             continuousConvState.value = enabled
+        }
+
+        override suspend fun saveVoiceEngineProvider(providerId: String) {
+            voiceProviderState.value = providerId
+        }
+
+        override suspend fun saveElevenLabsApiKey(rawKey: String) {
+            elevenLabsKeyState.value = rawKey.trim()
+        }
+
+        override suspend fun getElevenLabsApiKey(): String = elevenLabsKeyState.value
+
+        override suspend fun clearElevenLabsApiKey() {
+            elevenLabsKeyState.value = ""
+        }
+
+        override suspend fun saveElevenLabsVoiceId(voiceId: String) {
+            elevenLabsVoiceIdState.value = voiceId
+        }
+
+        override suspend fun saveElevenLabsModelId(modelId: String) {
+            elevenLabsModelIdState.value = modelId
+        }
+
+        override suspend fun saveElevenLabsStability(stability: Float) {
+            elevenLabsStabilityState.value = stability
+        }
+
+        override suspend fun saveElevenLabsSimilarityBoost(similarityBoost: Float) {
+            elevenLabsSimilarityState.value = similarityBoost
         }
 
         override suspend fun saveExternalTtsConfig(

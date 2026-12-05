@@ -105,15 +105,17 @@ fun HomeScreen(
         initialValue = 1.0f,
         targetValue = when (uiState.assistantStatus) {
             AssistantStatus.SPEAKING -> 1.12f
+            AssistantStatus.GENERATING_VOICE -> 1.10f
             AssistantStatus.PROCESSING -> 1.10f
             AssistantStatus.LISTENING -> 1.08f + uiState.voiceRmsLevel * 0.08f
-            AssistantStatus.IDLE -> 1.03f
+            AssistantStatus.IDLE, AssistantStatus.ERROR -> 1.03f
             AssistantStatus.SLEEP -> 1.01f
         },
         animationSpec = infiniteRepeatable(
             animation = tween(
                 durationMillis = when (uiState.assistantStatus) {
                     AssistantStatus.SPEAKING -> 850
+                    AssistantStatus.GENERATING_VOICE -> 900
                     AssistantStatus.PROCESSING -> 950
                     AssistantStatus.LISTENING -> 1100
                     else -> 2200
@@ -131,8 +133,10 @@ fun HomeScreen(
             AssistantStatus.IDLE -> OnlineEmerald
             AssistantStatus.LISTENING -> NeonCyan
             AssistantStatus.PROCESSING -> NeonPurple
+            AssistantStatus.GENERATING_VOICE -> Color(0xFF38BDF8)
             AssistantStatus.SPEAKING -> NeonPink
             AssistantStatus.SLEEP -> SleepIndigo
+            AssistantStatus.ERROR -> Color(0xFFFB7185)
         },
         animationSpec = spring(),
         label = "status_accent"
@@ -158,15 +162,19 @@ fun HomeScreen(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val auraAlpha = when (uiState.assistantStatus) {
                 AssistantStatus.SPEAKING -> 0.34f
+                AssistantStatus.GENERATING_VOICE -> 0.28f
                 AssistantStatus.PROCESSING -> 0.30f
                 AssistantStatus.LISTENING -> 0.28f
                 AssistantStatus.IDLE -> 0.14f
+                AssistantStatus.ERROR -> 0.22f
                 AssistantStatus.SLEEP -> 0.10f
             }
             val auraColor = when (uiState.assistantStatus) {
                 AssistantStatus.LISTENING -> NeonCyan
+                AssistantStatus.GENERATING_VOICE -> Color(0xFF38BDF8)
                 AssistantStatus.PROCESSING -> NeonPurple
                 AssistantStatus.SLEEP -> SleepIndigo
+                AssistantStatus.ERROR -> Color(0xFFFB7185)
                 else -> NeonPink
             }
             drawCircle(
@@ -254,7 +262,9 @@ fun HomeScreen(
                             "\"${uiState.voiceTranscript}\""
                         uiState.assistantStatus == AssistantStatus.PROCESSING && uiState.voiceTranscript.isNotBlank() ->
                             "\"${uiState.voiceTranscript}\""
-                        uiState.assistantStatus == AssistantStatus.SPEAKING && uiState.voiceResponsePreview.isNotBlank() ->
+                        (uiState.assistantStatus == AssistantStatus.SPEAKING ||
+                            uiState.assistantStatus == AssistantStatus.GENERATING_VOICE) &&
+                            uiState.voiceResponsePreview.isNotBlank() ->
                             uiState.voiceResponsePreview.take(90)
                         else -> null
                     }
@@ -308,6 +318,7 @@ fun HomeScreen(
                         val isSleeping = uiState.assistantStatus == AssistantStatus.SLEEP
                         val isActive = uiState.assistantStatus == AssistantStatus.LISTENING ||
                             uiState.assistantStatus == AssistantStatus.PROCESSING ||
+                            uiState.assistantStatus == AssistantStatus.GENERATING_VOICE ||
                             uiState.assistantStatus == AssistantStatus.SPEAKING
 
                         GlassActionChip(
@@ -573,8 +584,10 @@ private fun FloatingCharacterStatusCard(
                     text = when (status) {
                         AssistantStatus.LISTENING -> "Mic active"
                         AssistantStatus.PROCESSING -> "Gemini AI"
+                        AssistantStatus.GENERATING_VOICE -> "Voice gen"
                         AssistantStatus.SPEAKING -> "Male voice"
                         AssistantStatus.SLEEP -> "Paused"
+                        AssistantStatus.ERROR -> "Voice error"
                         AssistantStatus.IDLE -> "Voice screen"
                     },
                     style = MaterialTheme.typography.labelSmall,
@@ -671,6 +684,7 @@ private fun CentralVoiceOrbButton(
 ) {
     val isActive = status == AssistantStatus.LISTENING ||
         status == AssistantStatus.PROCESSING ||
+        status == AssistantStatus.GENERATING_VOICE ||
         status == AssistantStatus.SPEAKING
     val ringSize by animateDpAsState(
         targetValue = if (isActive) 92.dp else 84.dp,
@@ -681,7 +695,9 @@ private fun CentralVoiceOrbButton(
         colors = when (status) {
             AssistantStatus.LISTENING -> listOf(NeonCyan, NeonPurple, NeonPink)
             AssistantStatus.PROCESSING -> listOf(ElectricViolet, NeonCyan, NeonPurple)
+            AssistantStatus.GENERATING_VOICE -> listOf(Color(0xFF38BDF8), NeonPurple, NeonPink)
             AssistantStatus.SLEEP -> listOf(SleepIndigo, ElectricViolet)
+            AssistantStatus.ERROR -> listOf(Color(0xFFFB7185), NeonPink)
             else -> listOf(NeonPurple, NeonPink, ElectricViolet)
         }
     )

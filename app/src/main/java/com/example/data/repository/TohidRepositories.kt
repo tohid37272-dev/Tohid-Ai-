@@ -18,6 +18,9 @@ import com.example.data.remote.TohidPersonality
 import com.example.data.remote.supportedGeminiModels
 import com.example.voice.AndroidVoiceRecognizer
 import com.example.voice.AndroidVoiceSynthesizer
+import com.example.voice.ElevenLabsApi
+import com.example.voice.ElevenLabsConnectionInfo
+import com.example.voice.OkHttpElevenLabsApi
 import com.example.voice.VoiceRecognizer
 import com.example.voice.VoiceSynthesizer
 import kotlinx.coroutines.CancellationException
@@ -38,7 +41,8 @@ sealed interface ChatStreamProgress {
 
 class SettingsRepository(
     private val store: CredentialAndPrefsStore,
-    private val geminiClient: GeminiClient
+    private val geminiClient: GeminiClient,
+    private val elevenLabsApi: ElevenLabsApi? = null
 ) {
     val apiKeyFlow: Flow<String> = store.apiKeyFlow
     val selectedModelFlow: Flow<String> = store.selectedModelFlow
@@ -54,6 +58,12 @@ class SettingsRepository(
     val voiceRecognitionLanguageFlow: Flow<String> = store.voiceRecognitionLanguageFlow
     val autoSpeakResponsesFlow: Flow<Boolean> = store.autoSpeakResponsesFlow
     val continuousConversationFlow: Flow<Boolean> = store.continuousConversationFlow
+    val voiceEngineProviderFlow: Flow<String> = store.voiceEngineProviderFlow
+    val elevenLabsApiKeyFlow: Flow<String> = store.elevenLabsApiKeyFlow
+    val elevenLabsVoiceIdFlow: Flow<String> = store.elevenLabsVoiceIdFlow
+    val elevenLabsModelIdFlow: Flow<String> = store.elevenLabsModelIdFlow
+    val elevenLabsStabilityFlow: Flow<Float> = store.elevenLabsStabilityFlow
+    val elevenLabsSimilarityBoostFlow: Flow<Float> = store.elevenLabsSimilarityBoostFlow
     val externalTtsEnabledFlow: Flow<Boolean> = store.externalTtsEnabledFlow
     val externalTtsEndpointFlow: Flow<String> = store.externalTtsEndpointFlow
     val externalTtsApiKeyFlow: Flow<String> = store.externalTtsApiKeyFlow
@@ -75,6 +85,15 @@ class SettingsRepository(
     suspend fun saveVoiceRecognitionLanguage(languageTag: String) = store.saveVoiceRecognitionLanguage(languageTag)
     suspend fun saveAutoSpeakResponses(enabled: Boolean) = store.saveAutoSpeakResponses(enabled)
     suspend fun saveContinuousConversation(enabled: Boolean) = store.saveContinuousConversation(enabled)
+    suspend fun saveVoiceEngineProvider(providerId: String) = store.saveVoiceEngineProvider(providerId)
+    suspend fun saveElevenLabsApiKey(rawKey: String) = store.saveElevenLabsApiKey(rawKey)
+    suspend fun getElevenLabsApiKey(): String = store.getElevenLabsApiKey()
+    suspend fun clearElevenLabsApiKey() = store.clearElevenLabsApiKey()
+    suspend fun saveElevenLabsVoiceId(voiceId: String) = store.saveElevenLabsVoiceId(voiceId)
+    suspend fun saveElevenLabsModelId(modelId: String) = store.saveElevenLabsModelId(modelId)
+    suspend fun saveElevenLabsStability(stability: Float) = store.saveElevenLabsStability(stability)
+    suspend fun saveElevenLabsSimilarityBoost(similarityBoost: Float) =
+        store.saveElevenLabsSimilarityBoost(similarityBoost)
     suspend fun saveExternalTtsConfig(
         enabled: Boolean,
         endpointUrl: String,
@@ -84,6 +103,12 @@ class SettingsRepository(
 
     suspend fun testConnection(apiKey: String, modelId: String): Result<String> {
         return geminiClient.testConnection(apiKey, modelId)
+    }
+
+    suspend fun testElevenLabsConnection(apiKey: String): Result<ElevenLabsConnectionInfo> {
+        val api = elevenLabsApi
+            ?: return Result.failure(IllegalStateException("ElevenLabs client unavailable"))
+        return api.testConnection(apiKey)
     }
 }
 
@@ -443,10 +468,14 @@ class TohidAppContainer(
     val credentialStore: CredentialAndPrefsStore = DataStoreCredentialStore(context),
     val networkChecker: NetworkChecker = AndroidNetworkChecker(context),
     val geminiClient: GeminiClient = OkHttpGeminiClient(networkChecker),
+    val elevenLabsApi: ElevenLabsApi = OkHttpElevenLabsApi(networkChecker),
     val voiceRecognizer: VoiceRecognizer = AndroidVoiceRecognizer(context),
-    val voiceSynthesizer: VoiceSynthesizer = AndroidVoiceSynthesizer(context)
+    val voiceSynthesizer: VoiceSynthesizer = AndroidVoiceSynthesizer(
+        context = context,
+        elevenLabsApi = elevenLabsApi
+    )
 ) {
-    val settingsRepository = SettingsRepository(credentialStore, geminiClient)
+    val settingsRepository = SettingsRepository(credentialStore, geminiClient, elevenLabsApi)
     val chatRepository = TohidChatRepository(database.conversationDao(), credentialStore, geminiClient)
 
     companion object {
