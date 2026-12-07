@@ -16,6 +16,9 @@ import com.example.data.remote.NetworkChecker
 import com.example.data.remote.OkHttpGeminiClient
 import com.example.data.remote.TohidPersonality
 import com.example.data.remote.supportedGeminiModels
+import com.example.termux.AndroidTermuxCommander
+import com.example.termux.TermuxAgentEngine
+import com.example.termux.TermuxCommander
 import com.example.voice.AndroidVoiceRecognizer
 import com.example.voice.AndroidVoiceSynthesizer
 import com.example.voice.ElevenLabsApi
@@ -109,6 +112,39 @@ class SettingsRepository(
         val api = elevenLabsApi
             ?: return Result.failure(IllegalStateException("ElevenLabs client unavailable"))
         return api.testConnection(apiKey)
+    }
+
+    suspend fun generateSingleReply(
+        apiKey: String,
+        modelId: String,
+        systemInstruction: String,
+        userPrompt: String
+    ): Result<String> {
+        return try {
+            val sb = StringBuilder()
+            var completed = ""
+            geminiClient.streamChatResponse(
+                apiKey = apiKey,
+                modelId = modelId,
+                history = listOf(GeminiTurn(role = "user", text = userPrompt)),
+                systemInstruction = systemInstruction
+            ).collect { event ->
+                when (event) {
+                    is GeminiStreamEvent.Delta -> sb.append(event.text)
+                    is GeminiStreamEvent.Completed -> completed = event.fullText
+                }
+            }
+            val finalText = completed.ifBlank { sb.toString() }.trim()
+            if (finalText.isEmpty()) {
+                Result.failure(GeminiException.MalformedResponse())
+            } else {
+                Result.success(finalText)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure((t as? GeminiException) ?: GeminiException.MalformedResponse(t))
+        }
     }
 }
 
@@ -473,7 +509,9 @@ class TohidAppContainer(
     val voiceSynthesizer: VoiceSynthesizer = AndroidVoiceSynthesizer(
         context = context,
         elevenLabsApi = elevenLabsApi
-    )
+    ),
+    val termuxCommander: TermuxCommander = AndroidTermuxCommander(context),
+    val termuxAgentEngine: TermuxAgentEngine = TermuxAgentEngine(geminiClient)
 ) {
     val settingsRepository = SettingsRepository(credentialStore, geminiClient, elevenLabsApi)
     val chatRepository = TohidChatRepository(database.conversationDao(), credentialStore, geminiClient)

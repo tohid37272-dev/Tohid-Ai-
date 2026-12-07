@@ -12,6 +12,15 @@ import com.example.data.repository.ChatStreamProgress
 import com.example.data.repository.SettingsRepository
 import com.example.data.repository.TohidAppContainer
 import com.example.data.repository.TohidChatRepository
+import com.example.termux.TermuxAgentEngine
+import com.example.termux.TermuxAgentPhase
+import com.example.termux.TermuxAgentState
+import com.example.termux.TermuxCommandRequest
+import com.example.termux.TermuxCommander
+import com.example.termux.TermuxConstants
+import com.example.termux.TermuxLogEntry
+import com.example.termux.TermuxPlanStep
+import com.example.termux.TermuxStepStatus
 import com.example.voice.ElevenLabsConfig
 import com.example.voice.ElevenLabsException
 import com.example.voice.ExternalTtsConfig
@@ -19,6 +28,7 @@ import com.example.voice.VoiceRecognizer
 import com.example.voice.VoiceSynthesizer
 import com.example.voice.presetElevenLabsMaleVoices
 import kotlinx.coroutines.Job
+import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -99,7 +109,12 @@ data class TohidUiState(
     val contextMemoryEnabled: Boolean = true,
     val bilingualAutoDetect: Boolean = true,
     val preferredLanguage: String = "English & বাংলা",
-    val privateSessionLock: Boolean = false
+    val privateSessionLock: Boolean = false,
+    // Termux Power, Builders & Web Search state
+    val termuxAgent: TermuxAgentState = TermuxAgentState(),
+    val websiteBuilder: WebsiteBuilderState = WebsiteBuilderState(),
+    val androidAppBuilder: AndroidAppBuilderState = AndroidAppBuilderState(),
+    val webSearch: WebSearchState = WebSearchState()
 )
 
 private val defaultNotes = listOf(
@@ -139,7 +154,9 @@ class TohidUiViewModel(
     private val chatRepository: TohidChatRepository,
     private val settingsRepository: SettingsRepository,
     private val voiceRecognizer: VoiceRecognizer,
-    private val voiceSynthesizer: VoiceSynthesizer
+    private val voiceSynthesizer: VoiceSynthesizer,
+    private val termuxCommander: TermuxCommander? = null,
+    private val termuxAgentEngine: TermuxAgentEngine? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(TohidUiState())
@@ -148,6 +165,8 @@ class TohidUiViewModel(
     private var messageObserverJob: Job? = null
     private var streamingJob: Job? = null
     private var continuousListenJob: Job? = null
+    private var termuxJob: Job? = null
+    private var builderJob: Job? = null
     private var liveStreamingText: String = ""
 
     private var isVoiceRequestInProgress: Boolean = false
@@ -160,6 +179,7 @@ class TohidUiViewModel(
         observeSettingsAndConversations()
         observeVoiceEngines()
         initializeActiveConversation()
+        refreshTermuxEnvironment()
     }
 
     private fun observeSettingsAndConversations() {
@@ -1595,9 +1615,764 @@ class TohidUiViewModel(
         speakAssistantResponse(text = sample, triggerContinuousListenAfter = false)
     }
 
+    // ---- Real Termux Power Autonomous Agent ----
+
+    fun refreshTermuxEnvironment() {
+        val env = termuxCommander?.inspectEnvironment() ?: return
+        _uiState.update { state ->
+            state.copy(
+                termuxAgent = state.termuxAgent.copy(
+                    environment = env.copy(
+                        lastDetectedExternalAppsBlocked = state.termuxAgent.environment.lastDetectedExternalAppsBlocked
+                    )
+                )
+            )
+        }
+    }
+
+    fun openTermuxApp() {
+        val opened = termuxCommander?.openTermuxApp() ?: false
+        if (!opened) {
+            _uiState.update { state ->
+                state.copy(
+                    termuxAgent = state.termuxAgent.copy(
+                        agentBannerError = "Termux অ্যাপ খোলা যায়নি। ফোনে com.termux ইনস্টল আছে কি না যাচাই করুন।"
+                    )
+                )
+            }
+        }
+    }
+
+    fun openTermuxInstallPage() {
+        termuxCommander?.openTermuxInstallPage()
+    }
+
+    fun updateTermuxInstruction(value: String) {
+        _uiState.update { state ->
+            state.copy(
+                termuxAgent = state.termuxAgent.copy(
+                    instructionInput = value,
+                    agentBannerError = null
+                )
+            )
+        }
+    }
+
+    fun updateTermuxWorkdir(value: String) {
+        _uiState.update { state ->
+            state.copy(termuxAgent = state.termuxAgent.copy(workingDirectory = value))
+        }
+    }
+
+    fun toggleTermuxBackgroundCapture(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(termuxAgent = state.termuxAgent.copy(runInBackgroundCapture = enabled))
+        }
+    }
+
+    fun toggleTermuxAutoAnalyzeErrors(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(termuxAgent = state.termuxAgent.copy(autoAnalyzeErrors = enabled))
+        }
+    }
+
+    fun updatePendingTermuxCommand(command: String) {
+        _uiState.update { state ->
+            state.copy(termuxAgent = state.termuxAgent.copy(editablePendingCommand = command))
+        }
+    }
+
+    fun resetTermuxWorkflow() {
+        termuxJob?.cancel()
+        _uiState.update { state ->
+            state.copy(
+                termuxAgent = state.termuxAgent.copy(
+                    phase = TermuxAgentPhase.IDLE,
+                    activePlan = null,
+                    currentStepIndex = 0,
+                    editablePendingCommand = "",
+                    errorDiagnosis = null,
+                    finalHonestReport = null,
+                    agentBannerError = null
+                )
+            )
+        }
+    }
+
+    fun analyzeAndPlanTermuxTask(overrideInstruction: String? = null) {
+        val instruction = (overrideInstruction ?: _uiState.value.termuxAgent.instructionInput).trim()
+        if (instruction.isEmpty()) {
+            _uiState.update { state ->
+                state.copy(
+                    termuxAgent = state.termuxAgent.copy(
+                        agentBannerError = "অনুগ্রহ করে Termux-এর জন্য একটি নির্দেশ লিখুন।"
+                    )
+                )
+            }
+            return
+        }
+        val engine = termuxAgentEngine
+        if (engine == null) {
+            _uiState.update { state ->
+                state.copy(
+                    termuxAgent = state.termuxAgent.copy(
+                        phase = TermuxAgentPhase.FAILED,
+                        agentBannerError = "Termux Agent Engine কনফিগার করা হয়নি।"
+                    )
+                )
+            }
+            return
+        }
+
+        termuxJob?.cancel()
+        termuxJob = viewModelScope.launch {
+            val apiKey = resolveActiveGeminiApiKey()
+            val modelId = _uiState.value.selectedModelId
+            val workdir = _uiState.value.termuxAgent.workingDirectory.trim()
+                .ifBlank { TermuxConstants.DEFAULT_WORKDIR }
+            val env = termuxCommander?.inspectEnvironment() ?: _uiState.value.termuxAgent.environment
+
+            _uiState.update { state ->
+                state.copy(
+                    termuxAgent = state.termuxAgent.copy(
+                        environment = env,
+                        instructionInput = instruction,
+                        phase = TermuxAgentPhase.ANALYZING_INSTRUCTION,
+                        activePlan = null,
+                        currentStepIndex = 0,
+                        editablePendingCommand = "",
+                        errorDiagnosis = null,
+                        finalHonestReport = null,
+                        agentBannerError = null,
+                        logs = state.termuxAgent.logs + TermuxLogEntry(
+                            id = "log_${UUID.randomUUID()}",
+                            timestampLabel = nowShortTime(),
+                            title = "Step 1-4: Gemini Task Analysis",
+                            note = "Instruction: $instruction"
+                        )
+                    )
+                )
+            }
+
+            val planResult = engine.createExecutionPlan(
+                apiKey = apiKey,
+                modelId = modelId,
+                instruction = instruction,
+                workdir = workdir,
+                preferredLanguage = _uiState.value.preferredLanguage
+            )
+
+            planResult.fold(
+                onSuccess = { plan ->
+                    val firstCmd = plan.steps.firstOrNull()?.command.orEmpty()
+                    _uiState.update { state ->
+                        state.copy(
+                            termuxAgent = state.termuxAgent.copy(
+                                phase = TermuxAgentPhase.AWAITING_APPROVAL,
+                                activePlan = plan,
+                                currentStepIndex = 0,
+                                editablePendingCommand = firstCmd,
+                                logs = state.termuxAgent.logs + TermuxLogEntry(
+                                    id = "log_${UUID.randomUUID()}",
+                                    timestampLabel = nowShortTime(),
+                                    title = "Plan Ready — Awaiting User Approval",
+                                    note = "${plan.steps.size} command step(s) prepared. Nothing will execute until approved."
+                                )
+                            )
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val msg = (error as? GeminiException)?.userMessageBn
+                        ?: error.message
+                        ?: "Gemini দিয়ে পরিকল্পনা তৈরি করা যায়নি।"
+                    _uiState.update { state ->
+                        state.copy(
+                            termuxAgent = state.termuxAgent.copy(
+                                phase = TermuxAgentPhase.FAILED,
+                                agentBannerError = msg,
+                                logs = state.termuxAgent.logs + TermuxLogEntry(
+                                    id = "log_${UUID.randomUUID()}",
+                                    timestampLabel = nowShortTime(),
+                                    title = "Planning Error",
+                                    note = msg,
+                                    isError = true
+                                )
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun approveAndExecuteCurrentTermuxStep() {
+        val agent = _uiState.value.termuxAgent
+        val plan = agent.activePlan ?: return
+        val stepIdx = agent.currentStepIndex
+        val step = plan.steps.getOrNull(stepIdx) ?: return
+        if (step.status != TermuxStepStatus.PENDING_APPROVAL) return
+
+        val commander = termuxCommander
+        if (commander == null) {
+            _uiState.update { state ->
+                state.copy(
+                    termuxAgent = state.termuxAgent.copy(
+                        phase = TermuxAgentPhase.FAILED,
+                        agentBannerError = "TermuxCommander উপলব্ধ নয়।"
+                    )
+                )
+            }
+            return
+        }
+
+        val approvedCommand = agent.editablePendingCommand.trim().ifBlank { step.command }
+        val updatedStepsRunning = plan.steps.toMutableList().apply {
+            this[stepIdx] = step.copy(
+                command = approvedCommand,
+                status = TermuxStepStatus.APPROVED_RUNNING
+            )
+        }
+
+        termuxJob?.cancel()
+        termuxJob = viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    termuxAgent = state.termuxAgent.copy(
+                        phase = TermuxAgentPhase.EXECUTING_IN_TERMUX,
+                        activePlan = plan.copy(steps = updatedStepsRunning),
+                        errorDiagnosis = null,
+                        agentBannerError = null
+                    )
+                )
+            }
+
+            val request = TermuxCommandRequest(
+                executionId = "termux_${UUID.randomUUID()}",
+                command = approvedCommand,
+                workdir = step.workdir.ifBlank { agent.workingDirectory },
+                runInBackground = agent.runInBackgroundCapture
+            )
+            val result = commander.executeCommand(request)
+            val latestEnv = commander.inspectEnvironment()
+            val externalBlocked = result.termuxErrorMessage
+                ?.contains("allow-external-apps", ignoreCase = true) == true
+
+            val stepSucceeded = result.isConfirmedSuccess ||
+                (result.dispatchedToTermux && !result.executedInBackground && result.termuxErrorMessage.isNullOrBlank())
+
+            val finalStepStatus = if (stepSucceeded) {
+                TermuxStepStatus.SUCCEEDED
+            } else {
+                TermuxStepStatus.FAILED
+            }
+
+            val currentPlanAfterRun = (_uiState.value.termuxAgent.activePlan ?: plan).let { p ->
+                val list = p.steps.toMutableList()
+                list[stepIdx] = list[stepIdx].copy(
+                    command = approvedCommand,
+                    status = finalStepStatus,
+                    lastResult = result
+                )
+                p.copy(steps = list)
+            }
+
+            val logEntry = TermuxLogEntry(
+                id = "log_${UUID.randomUUID()}",
+                timestampLabel = nowShortTime(),
+                title = if (stepSucceeded) {
+                    if (result.executedInBackground) "Step ${step.stepNumber} Verified (Exit 0)"
+                    else "Step ${step.stepNumber} Opened in Termux Foreground"
+                } else {
+                    "Step ${step.stepNumber} Failed"
+                },
+                command = approvedCommand,
+                exitCode = result.exitCode,
+                stdout = result.stdout,
+                stderr = result.stderr,
+                note = result.termuxErrorMessage ?: if (!result.executedInBackground && result.dispatchedToTermux) {
+                    "Dispatched to Termux UI (foreground mode does not capture stdout back)."
+                } else {
+                    ""
+                },
+                isError = !stepSucceeded
+            )
+
+            _uiState.update { state ->
+                state.copy(
+                    termuxAgent = state.termuxAgent.copy(
+                        environment = latestEnv.copy(
+                            lastDetectedExternalAppsBlocked = externalBlocked ||
+                                state.termuxAgent.environment.lastDetectedExternalAppsBlocked
+                        ),
+                        activePlan = currentPlanAfterRun,
+                        logs = state.termuxAgent.logs + logEntry
+                    )
+                )
+            }
+
+            if (stepSucceeded) {
+                advanceOrVerifyPlan(currentPlanAfterRun, stepIdx)
+            } else {
+                handleFailedTermuxStep(
+                    plan = currentPlanAfterRun,
+                    failedIdx = stepIdx,
+                    failedStep = currentPlanAfterRun.steps[stepIdx],
+                    result = result
+                )
+            }
+        }
+    }
+
+    fun rejectCurrentTermuxStep() {
+        val agent = _uiState.value.termuxAgent
+        val plan = agent.activePlan ?: return
+        val idx = agent.currentStepIndex
+        val step = plan.steps.getOrNull(idx) ?: return
+        if (step.status != TermuxStepStatus.PENDING_APPROVAL) return
+
+        val updatedList = plan.steps.toMutableList().apply {
+            this[idx] = step.copy(status = TermuxStepStatus.REJECTED)
+        }
+        val updatedPlan = plan.copy(steps = updatedList)
+        _uiState.update { state ->
+            state.copy(
+                termuxAgent = state.termuxAgent.copy(
+                    activePlan = updatedPlan,
+                    logs = state.termuxAgent.logs + TermuxLogEntry(
+                        id = "log_${UUID.randomUUID()}",
+                        timestampLabel = nowShortTime(),
+                        title = "Step ${step.stepNumber} Skipped by User",
+                        command = step.command,
+                        note = "Not executed because user did not approve."
+                    )
+                )
+            )
+        }
+        termuxJob?.cancel()
+        termuxJob = viewModelScope.launch {
+            advanceOrVerifyPlan(updatedPlan, idx)
+        }
+    }
+
+    private suspend fun advanceOrVerifyPlan(plan: com.example.termux.TermuxExecutionPlan, currentIdx: Int) {
+        val nextIdx = (currentIdx + 1 until plan.steps.size).firstOrNull { i ->
+            plan.steps[i].status == TermuxStepStatus.PENDING_APPROVAL
+        }
+        if (nextIdx != null) {
+            _uiState.update { state ->
+                state.copy(
+                    termuxAgent = state.termuxAgent.copy(
+                        phase = TermuxAgentPhase.AWAITING_APPROVAL,
+                        currentStepIndex = nextIdx,
+                        editablePendingCommand = plan.steps[nextIdx].command
+                    )
+                )
+            }
+            return
+        }
+
+        _uiState.update { state ->
+            state.copy(termuxAgent = state.termuxAgent.copy(phase = TermuxAgentPhase.VERIFYING_RESULT))
+        }
+        val apiKey = resolveActiveGeminiApiKey()
+        val report = termuxAgentEngine?.generateVerificationReport(
+            apiKey = apiKey,
+            modelId = _uiState.value.selectedModelId,
+            plan = plan,
+            stepHistory = plan.steps,
+            preferredLanguage = _uiState.value.preferredLanguage
+        ) ?: "Workflow finished."
+
+        val lastEffectiveStep = plan.steps.lastOrNull { it.status != TermuxStepStatus.REJECTED }
+        val unrecoveredFailure = plan.steps.withIndex().any { (idx, s) ->
+            s.status == TermuxStepStatus.FAILED &&
+                plan.steps.drop(idx + 1).none { later ->
+                    later.isFixStep && later.status == TermuxStepStatus.SUCCEEDED
+                }
+        }
+        val anySucceeded = plan.steps.any { it.status == TermuxStepStatus.SUCCEEDED }
+        val finalPhase = if (!unrecoveredFailure &&
+            anySucceeded &&
+            lastEffectiveStep?.status == TermuxStepStatus.SUCCEEDED
+        ) {
+            TermuxAgentPhase.COMPLETED
+        } else {
+            TermuxAgentPhase.FAILED
+        }
+
+        _uiState.update { state ->
+            state.copy(
+                termuxAgent = state.termuxAgent.copy(
+                    phase = finalPhase,
+                    finalHonestReport = report,
+                    editablePendingCommand = ""
+                )
+            )
+        }
+    }
+
+    private suspend fun handleFailedTermuxStep(
+        plan: com.example.termux.TermuxExecutionPlan,
+        failedIdx: Int,
+        failedStep: TermuxPlanStep,
+        result: com.example.termux.TermuxCommandResult
+    ) {
+        val agent = _uiState.value.termuxAgent
+        val engine = termuxAgentEngine
+        val apiKey = resolveActiveGeminiApiKey()
+
+        if (agent.autoAnalyzeErrors && engine != null && result.dispatchedToTermux && apiKey.isNotBlank()) {
+            _uiState.update { state ->
+                state.copy(termuxAgent = state.termuxAgent.copy(phase = TermuxAgentPhase.ANALYZING_ERROR))
+            }
+            val fixResult = engine.analyzeErrorAndProposeFix(
+                apiKey = apiKey,
+                modelId = _uiState.value.selectedModelId,
+                taskPrompt = plan.taskPrompt,
+                failedStep = failedStep,
+                result = result,
+                preferredLanguage = _uiState.value.preferredLanguage
+            )
+            fixResult.onSuccess { proposal ->
+                if (proposal.fixSteps.isNotEmpty()) {
+                    val insertedIdx = failedIdx + 1
+                    val merged = plan.steps.toMutableList().apply {
+                        addAll(insertedIdx, proposal.fixSteps)
+                    }.mapIndexed { idx, s -> s.copy(stepNumber = idx + 1) }
+                    val updatedPlan = plan.copy(steps = merged)
+                    _uiState.update { state ->
+                        state.copy(
+                            termuxAgent = state.termuxAgent.copy(
+                                phase = TermuxAgentPhase.AWAITING_APPROVAL,
+                                activePlan = updatedPlan,
+                                currentStepIndex = insertedIdx,
+                                editablePendingCommand = merged[insertedIdx].command,
+                                errorDiagnosis = proposal.diagnosis,
+                                logs = state.termuxAgent.logs + TermuxLogEntry(
+                                    id = "log_${UUID.randomUUID()}",
+                                    timestampLabel = nowShortTime(),
+                                    title = "Gemini Proposed Fix (Approval Required)",
+                                    note = proposal.diagnosis
+                                )
+                            )
+                        )
+                    }
+                    return
+                }
+            }
+        }
+
+        val honestReport = engine?.generateVerificationReport(
+            apiKey = apiKey,
+            modelId = _uiState.value.selectedModelId,
+            plan = plan,
+            stepHistory = plan.steps,
+            preferredLanguage = _uiState.value.preferredLanguage
+        ) ?: (result.termuxErrorMessage ?: "Command failed with exit code ${result.exitCode}.")
+
+        _uiState.update { state ->
+            state.copy(
+                termuxAgent = state.termuxAgent.copy(
+                    phase = TermuxAgentPhase.FAILED,
+                    errorDiagnosis = result.termuxErrorMessage ?: result.stderr.ifBlank { null },
+                    finalHonestReport = honestReport,
+                    agentBannerError = result.termuxErrorMessage
+                )
+            )
+        }
+    }
+
+    // ---- Website Builder, Android App Builder & Web Search ----
+
+    fun updateWebsiteProjectName(name: String) {
+        val sanitizedSlug = name.trim().lowercase().replace(Regex("[^a-z0-9_-]+"), "-").trim('-')
+            .ifBlank { "web-project" }
+        _uiState.update { state ->
+            state.copy(
+                websiteBuilder = state.websiteBuilder.copy(
+                    projectName = name,
+                    targetDirectory = "${TermuxConstants.DEFAULT_WORKDIR}/tohid_projects/websites/$sanitizedSlug",
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun updateWebsiteDirectory(dir: String) {
+        _uiState.update { state ->
+            state.copy(websiteBuilder = state.websiteBuilder.copy(targetDirectory = dir))
+        }
+    }
+
+    fun selectWebsiteStack(stack: WebsiteStack) {
+        _uiState.update { state ->
+            state.copy(websiteBuilder = state.websiteBuilder.copy(selectedStack = stack))
+        }
+    }
+
+    fun updateWebsitePrompt(prompt: String) {
+        _uiState.update { state ->
+            state.copy(websiteBuilder = state.websiteBuilder.copy(prompt = prompt, errorMessage = null))
+        }
+    }
+
+    fun generateWebsiteBlueprint() {
+        val wb = _uiState.value.websiteBuilder
+        if (wb.prompt.isBlank()) return
+        builderJob?.cancel()
+        builderJob = viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    websiteBuilder = state.websiteBuilder.copy(
+                        isGenerating = true,
+                        errorMessage = null
+                    )
+                )
+            }
+            val apiKey = resolveActiveGeminiApiKey()
+            val result = settingsRepository.generateSingleReply(
+                apiKey = apiKey,
+                modelId = _uiState.value.selectedModelId,
+                systemInstruction = "You are TOHID AI's Website Builder Architect. Generate clean, complete, production-ready website project structure, starter code, and Termux setup/run commands.",
+                userPrompt = """
+                    Project Name: ${wb.projectName}
+                    Stack: ${wb.selectedStack.label} (${wb.selectedStack.runtimeHint})
+                    Target Folder: ${wb.targetDirectory}
+                    Requirements: ${wb.prompt}
+                """.trimIndent()
+            )
+            result.fold(
+                onSuccess = { text ->
+                    _uiState.update { state ->
+                        state.copy(
+                            websiteBuilder = state.websiteBuilder.copy(
+                                isGenerating = false,
+                                generatedBlueprint = text
+                            )
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val msg = (error as? GeminiException)?.userMessageBn ?: "Blueprint তৈরি করা যায়নি।"
+                    _uiState.update { state ->
+                        state.copy(
+                            websiteBuilder = state.websiteBuilder.copy(
+                                isGenerating = false,
+                                errorMessage = msg
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun buildWebsiteTermuxInstruction(): String {
+        val wb = _uiState.value.websiteBuilder
+        val target = wb.targetDirectory.trim()
+            .ifBlank { "${TermuxConstants.DEFAULT_WORKDIR}/tohid_projects/websites/site" }
+        _uiState.update { state ->
+            state.copy(termuxAgent = state.termuxAgent.copy(workingDirectory = TermuxConstants.DEFAULT_WORKDIR))
+        }
+        return """
+            Create a complete ${wb.selectedStack.label} website project named "${wb.projectName}" inside $target.
+            Features requested: ${wb.prompt}
+            Steps required:
+            1. Ensure project directory $target exists (`mkdir -p $target`).
+            2. Create the actual source files (e.g., index.html, styles.css, app.js or stack files) inside $target.
+            3. Verify the created files and syntax check them (do not hang on an infinite foreground server inside background mode; verify files and report how to serve on localhost:8080).
+        """.trimIndent()
+    }
+
+    fun saveWebsiteBlueprintToNotes() {
+        val wb = _uiState.value.websiteBuilder
+        if (wb.generatedBlueprint.isBlank()) return
+        addNote(
+            title = "Web: ${wb.projectName} (${wb.selectedStack.label})",
+            content = wb.generatedBlueprint.take(1500),
+            category = "Code"
+        )
+    }
+
+    fun updateAndroidAppName(name: String) {
+        val folderName = name.trim().replace(Regex("[^A-Za-z0-9_-]+"), "").ifBlank { "MyAndroidApp" }
+        _uiState.update { state ->
+            state.copy(
+                androidAppBuilder = state.androidAppBuilder.copy(
+                    appName = name,
+                    targetDirectory = "${TermuxConstants.DEFAULT_WORKDIR}/tohid_projects/android/$folderName",
+                    errorMessage = null
+                )
+            )
+        }
+    }
+
+    fun updateAndroidPackageName(pkg: String) {
+        _uiState.update { state ->
+            state.copy(androidAppBuilder = state.androidAppBuilder.copy(packageName = pkg))
+        }
+    }
+
+    fun updateAndroidDirectory(dir: String) {
+        _uiState.update { state ->
+            state.copy(androidAppBuilder = state.androidAppBuilder.copy(targetDirectory = dir))
+        }
+    }
+
+    fun selectAndroidTemplate(template: AndroidProjectTemplate) {
+        _uiState.update { state ->
+            state.copy(androidAppBuilder = state.androidAppBuilder.copy(selectedTemplate = template))
+        }
+    }
+
+    fun updateAndroidPrompt(prompt: String) {
+        _uiState.update { state ->
+            state.copy(androidAppBuilder = state.androidAppBuilder.copy(prompt = prompt, errorMessage = null))
+        }
+    }
+
+    fun generateAndroidAppSpec() {
+        val ab = _uiState.value.androidAppBuilder
+        if (ab.prompt.isBlank()) return
+        builderJob?.cancel()
+        builderJob = viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    androidAppBuilder = state.androidAppBuilder.copy(
+                        isGenerating = true,
+                        errorMessage = null
+                    )
+                )
+            }
+            val apiKey = resolveActiveGeminiApiKey()
+            val result = settingsRepository.generateSingleReply(
+                apiKey = apiKey,
+                modelId = _uiState.value.selectedModelId,
+                systemInstruction = "You are TOHID AI's Android App Builder Engineer. Produce a real Jetpack Compose + Kotlin + Gradle project layout, key Kotlin source files, and Termux Gradle assembleDebug commands.",
+                userPrompt = """
+                    App Name: ${ab.appName}
+                    Package Name: ${ab.packageName}
+                    Template: ${ab.selectedTemplate.label}
+                    Target Directory: ${ab.targetDirectory}
+                    Features: ${ab.prompt}
+                """.trimIndent()
+            )
+            result.fold(
+                onSuccess = { text ->
+                    _uiState.update { state ->
+                        state.copy(
+                            androidAppBuilder = state.androidAppBuilder.copy(
+                                isGenerating = false,
+                                generatedSpec = text
+                            )
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val msg = (error as? GeminiException)?.userMessageBn ?: "Android স্পেক তৈরি করা যায়নি।"
+                    _uiState.update { state ->
+                        state.copy(
+                            androidAppBuilder = state.androidAppBuilder.copy(
+                                isGenerating = false,
+                                errorMessage = msg
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun buildAndroidTermuxInstruction(): String {
+        val ab = _uiState.value.androidAppBuilder
+        val target = ab.targetDirectory.trim()
+            .ifBlank { "${TermuxConstants.DEFAULT_WORKDIR}/tohid_projects/android/StarterApp" }
+        _uiState.update { state ->
+            state.copy(termuxAgent = state.termuxAgent.copy(workingDirectory = TermuxConstants.DEFAULT_WORKDIR))
+        }
+        return """
+            Create and build an Android project named "${ab.appName}" (package ${ab.packageName}, template ${ab.selectedTemplate.label}) in $target.
+            Requirements: ${ab.prompt}
+            Steps required:
+            1. Inspect Termux environment (`java -version`, `gradle -v`, and `ANDROID_HOME` / Android SDK path).
+            2. Create $target with Gradle/Kotlin Compose project files (settings.gradle.kts, build.gradle.kts, app/build.gradle.kts, AndroidManifest.xml, MainActivity.kt).
+            3. Run Gradle assembleDebug (`gradle assembleDebug` or `./gradlew assembleDebug`) if Android SDK & Gradle are available, and verify any produced APK with `find $target -name "*.apk"`.
+        """.trimIndent()
+    }
+
+    fun saveAndroidSpecToNotes() {
+        val ab = _uiState.value.androidAppBuilder
+        if (ab.generatedSpec.isBlank()) return
+        addNote(
+            title = "Android: ${ab.appName} (${ab.packageName})",
+            content = ab.generatedSpec.take(1500),
+            category = "Code"
+        )
+    }
+
+    fun updateWebSearchQuery(query: String) {
+        _uiState.update { state ->
+            state.copy(webSearch = state.webSearch.copy(query = query, errorMessage = null))
+        }
+    }
+
+    fun runWebSearchSynthesis() {
+        val query = _uiState.value.webSearch.query.trim()
+        if (query.isEmpty()) return
+        builderJob?.cancel()
+        builderJob = viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(webSearch = state.webSearch.copy(isSearching = true, errorMessage = null))
+            }
+            val apiKey = resolveActiveGeminiApiKey()
+            val result = settingsRepository.generateSingleReply(
+                apiKey = apiKey,
+                modelId = _uiState.value.selectedModelId,
+                systemInstruction = "You are TOHID AI's Technical Research Assistant. Provide accurate, structured answers, actionable developer steps, and search keywords in ${_uiState.value.preferredLanguage}.",
+                userPrompt = query
+            )
+            result.fold(
+                onSuccess = { text ->
+                    _uiState.update { state ->
+                        state.copy(
+                            webSearch = state.webSearch.copy(
+                                isSearching = false,
+                                synthesisOutput = text
+                            )
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val msg = (error as? GeminiException)?.userMessageBn ?: "রিসার্চ ফলাফল আনা যায়নি।"
+                    _uiState.update { state ->
+                        state.copy(
+                            webSearch = state.webSearch.copy(
+                                isSearching = false,
+                                errorMessage = msg
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    private suspend fun resolveActiveGeminiApiKey(): String {
+        return _uiState.value.apiKeyInput.trim().ifEmpty {
+            settingsRepository.getApiKey().trim()
+        }
+    }
+
+    private fun nowShortTime(): String {
+        return SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+    }
+
     override fun onCleared() {
         super.onCleared()
         continuousListenJob?.cancel()
+        termuxJob?.cancel()
+        builderJob?.cancel()
         voiceRecognizer.release()
         voiceSynthesizer.release()
     }
@@ -1644,7 +2419,9 @@ class TohidUiViewModel(
                 chatRepository = container.chatRepository,
                 settingsRepository = container.settingsRepository,
                 voiceRecognizer = container.voiceRecognizer,
-                voiceSynthesizer = container.voiceSynthesizer
+                voiceSynthesizer = container.voiceSynthesizer,
+                termuxCommander = container.termuxCommander,
+                termuxAgentEngine = container.termuxAgentEngine
             )
         }
 
@@ -1652,7 +2429,9 @@ class TohidUiViewModel(
             chatRepository: TohidChatRepository,
             settingsRepository: SettingsRepository,
             voiceRecognizer: VoiceRecognizer,
-            voiceSynthesizer: VoiceSynthesizer
+            voiceSynthesizer: VoiceSynthesizer,
+            termuxCommander: TermuxCommander? = null,
+            termuxAgentEngine: TermuxAgentEngine? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1660,7 +2439,9 @@ class TohidUiViewModel(
                     chatRepository = chatRepository,
                     settingsRepository = settingsRepository,
                     voiceRecognizer = voiceRecognizer,
-                    voiceSynthesizer = voiceSynthesizer
+                    voiceSynthesizer = voiceSynthesizer,
+                    termuxCommander = termuxCommander,
+                    termuxAgentEngine = termuxAgentEngine
                 ) as T
             }
         }

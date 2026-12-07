@@ -39,24 +39,26 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import androidx.navigation.navArgument
+import com.example.termux.TermuxConstants
 import com.example.ui.model.MicPermissionState
 import com.example.ui.model.TohidRoutes
 import com.example.ui.model.TohidUiViewModel
 import com.example.ui.screens.AboutScreen
+import com.example.ui.screens.AndroidAppBuilderScreen
 import com.example.ui.screens.CameraVisionScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.NotesScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SideMenuDrawerContent
-import com.example.ui.screens.ToolWorkspaceScreen
+import com.example.ui.screens.TermuxPowerScreen
 import com.example.ui.screens.VoiceAssistantScreen
+import com.example.ui.screens.WebSearchScreen
+import com.example.ui.screens.WebsiteBuilderScreen
 import com.example.ui.theme.DeepAmethyst
 import com.example.ui.theme.HindSiliguriFontFamily
 import com.example.ui.theme.NeonPink
@@ -102,6 +104,12 @@ fun TohidAiApp(
         )
     }
 
+    val termuxPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        viewModel.refreshTermuxEnvironment()
+    }
+
     val triggerVoiceMic: () -> Unit = {
         viewModel.onVoiceMicTriggered(
             hasMicPermission = hasMicPermission(),
@@ -121,6 +129,7 @@ fun TohidAiApp(
                         shouldShowRationale = shouldShowMicRationale()
                     )
                     viewModel.refreshTtsVoices()
+                    viewModel.refreshTermuxEnvironment()
                 }
                 Lifecycle.Event.ON_PAUSE,
                 Lifecycle.Event.ON_STOP -> {
@@ -136,13 +145,7 @@ fun TohidAiApp(
     }
 
     val navBackStackEntry by navController.currentBackStackEntryAsState()
-    val rawRoute = navBackStackEntry?.destination?.route ?: TohidRoutes.HOME
-    val currentRoute = if (rawRoute.startsWith(TohidRoutes.TOOL_PREFIX)) {
-        val toolArg = navBackStackEntry?.arguments?.getString("toolId").orEmpty()
-        TohidRoutes.toolRoute(toolArg)
-    } else {
-        rawRoute
-    }
+    val currentRoute = navBackStackEntry?.destination?.route ?: TohidRoutes.HOME
 
     val openDrawer: () -> Unit = {
         scope.launch { drawerState.open() }
@@ -280,6 +283,106 @@ fun TohidAiApp(
                 )
             }
 
+            composable(TohidRoutes.WEB_SEARCH) {
+                WebSearchScreen(
+                    state = uiState.webSearch,
+                    onBackClick = navigateBackToHome,
+                    onMenuClick = openDrawer,
+                    onQueryChange = viewModel::updateWebSearchQuery,
+                    onRunGeminiResearch = viewModel::runWebSearchSynthesis,
+                    onOpenBrowserSearch = {
+                        val q = uiState.webSearch.query.trim()
+                        if (q.isNotEmpty()) {
+                            val searchUri = Uri.parse(
+                                "https://www.google.com/search?q=${Uri.encode(q)}"
+                            )
+                            val browserIntent = Intent(Intent.ACTION_VIEW, searchUri)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            runCatching { context.startActivity(browserIntent) }
+                        }
+                    },
+                    onSendToTermux = {
+                        val q = uiState.webSearch.query.trim()
+                        val notes = uiState.webSearch.synthesisOutput.take(800)
+                        val task = if (notes.isNotBlank()) {
+                            "Based on research for \"$q\":\n$notes\n\nPrepare and verify the required files/packages in Termux."
+                        } else {
+                            q
+                        }
+                        viewModel.analyzeAndPlanTermuxTask(task)
+                        navigateTo(TohidRoutes.TERMUX_POWER)
+                    }
+                )
+            }
+
+            composable(TohidRoutes.TERMUX_POWER) {
+                TermuxPowerScreen(
+                    agentState = uiState.termuxAgent,
+                    onBackClick = navigateBackToHome,
+                    onMenuClick = openDrawer,
+                    onRefreshEnvironment = viewModel::refreshTermuxEnvironment,
+                    onRequestTermuxPermission = {
+                        termuxPermissionLauncher.launch(TermuxConstants.PERMISSION_RUN_COMMAND)
+                    },
+                    onOpenTermuxApp = viewModel::openTermuxApp,
+                    onInstallTermux = viewModel::openTermuxInstallPage,
+                    onInstructionChange = viewModel::updateTermuxInstruction,
+                    onWorkdirChange = viewModel::updateTermuxWorkdir,
+                    onToggleBackgroundCapture = viewModel::toggleTermuxBackgroundCapture,
+                    onToggleAutoAnalyzeErrors = viewModel::toggleTermuxAutoAnalyzeErrors,
+                    onAnalyzeAndPlan = { viewModel.analyzeAndPlanTermuxTask() },
+                    onPendingCommandChange = viewModel::updatePendingTermuxCommand,
+                    onApproveAndExecuteCurrentStep = viewModel::approveAndExecuteCurrentTermuxStep,
+                    onRejectCurrentStep = viewModel::rejectCurrentTermuxStep,
+                    onResetWorkflow = viewModel::resetTermuxWorkflow
+                )
+            }
+
+            composable(TohidRoutes.WEBSITE_BUILDER) {
+                WebsiteBuilderScreen(
+                    state = uiState.websiteBuilder,
+                    onBackClick = navigateBackToHome,
+                    onMenuClick = openDrawer,
+                    onProjectNameChange = viewModel::updateWebsiteProjectName,
+                    onTargetDirectoryChange = viewModel::updateWebsiteDirectory,
+                    onSelectStack = viewModel::selectWebsiteStack,
+                    onPromptChange = viewModel::updateWebsitePrompt,
+                    onGenerateBlueprint = viewModel::generateWebsiteBlueprint,
+                    onCreateAndRunInTermux = {
+                        val instruction = viewModel.buildWebsiteTermuxInstruction()
+                        viewModel.analyzeAndPlanTermuxTask(instruction)
+                        navigateTo(TohidRoutes.TERMUX_POWER)
+                    },
+                    onSaveToNotes = {
+                        viewModel.saveWebsiteBlueprintToNotes()
+                        navigateTo(TohidRoutes.NOTES)
+                    }
+                )
+            }
+
+            composable(TohidRoutes.ANDROID_APP_BUILDER) {
+                AndroidAppBuilderScreen(
+                    state = uiState.androidAppBuilder,
+                    onBackClick = navigateBackToHome,
+                    onMenuClick = openDrawer,
+                    onAppNameChange = viewModel::updateAndroidAppName,
+                    onPackageNameChange = viewModel::updateAndroidPackageName,
+                    onTargetDirectoryChange = viewModel::updateAndroidDirectory,
+                    onSelectTemplate = viewModel::selectAndroidTemplate,
+                    onPromptChange = viewModel::updateAndroidPrompt,
+                    onGenerateSpec = viewModel::generateAndroidAppSpec,
+                    onBuildApkInTermux = {
+                        val instruction = viewModel.buildAndroidTermuxInstruction()
+                        viewModel.analyzeAndPlanTermuxTask(instruction)
+                        navigateTo(TohidRoutes.TERMUX_POWER)
+                    },
+                    onSaveToNotes = {
+                        viewModel.saveAndroidSpecToNotes()
+                        navigateTo(TohidRoutes.NOTES)
+                    }
+                )
+            }
+
             composable(TohidRoutes.SETTINGS) {
                 SettingsScreen(
                     uiState = uiState,
@@ -292,18 +395,6 @@ fun TohidAiApp(
 
             composable(TohidRoutes.ABOUT) {
                 AboutScreen(
-                    onBackClick = navigateBackToHome,
-                    onMenuClick = openDrawer
-                )
-            }
-
-            composable(
-                route = "${TohidRoutes.TOOL_PREFIX}{toolId}",
-                arguments = listOf(navArgument("toolId") { type = NavType.StringType })
-            ) { entry ->
-                val toolId = entry.arguments?.getString("toolId").orEmpty()
-                ToolWorkspaceScreen(
-                    toolId = toolId,
                     onBackClick = navigateBackToHome,
                     onMenuClick = openDrawer
                 )

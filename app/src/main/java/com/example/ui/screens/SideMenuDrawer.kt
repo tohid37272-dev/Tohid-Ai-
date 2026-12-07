@@ -165,7 +165,7 @@ fun SideMenuDrawerContent(
                 }
             }
 
-            // Scrollable 17-item Menu
+            // Scrollable 11-item Menu
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),

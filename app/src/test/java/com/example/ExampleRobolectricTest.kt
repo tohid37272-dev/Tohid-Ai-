@@ -34,7 +34,22 @@ class ExampleRobolectricTest {
         assertEquals("TOHID AI", context.getString(R.string.brand_wordmark))
         assertEquals("আপনার কণ্ঠ, আমার জগৎ", context.getString(R.string.brand_tagline_bn))
         assertEquals("শুরু করুন", context.getString(R.string.status_start_bn))
-        assertEquals(17, tohidDrawerItems.size)
+        assertEquals(
+            listOf(
+                "Home",
+                "AI Chat",
+                "Voice Assistant",
+                "Camera Vision",
+                "Notes",
+                "Web Search",
+                "Termux Power",
+                "Website Builder",
+                "Android App Builder",
+                "Settings",
+                "About Tohid AI"
+            ),
+            tohidDrawerItems.map { it.title }
+        )
     }
 
     @Test
